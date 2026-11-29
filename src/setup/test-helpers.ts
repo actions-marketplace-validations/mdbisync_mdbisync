@@ -213,6 +213,8 @@ export interface FakeWorld {
      * when the app has no team access at all.
      */
     teamsHidden?: number;
+    /** A field Linear rejects during document validation. */
+    missingDocumentField?: 'Document.team' | 'DocumentFilter.team' | 'DocumentCreateInput.teamId' | 'DocumentUpdateInput.teamId';
     /**
      * Documents every read leaves out (the listing, reads by id, and
      * `document(id:)`, which answers not found), as a blank answer from
@@ -555,6 +557,21 @@ async function linear(world: FakeWorld, path: string, init: RequestInit | undefi
   }
   world.linear.beforeQuery?.(operationName, variables);
   if (operationName === 'SetupTargets') {
+    const missingField = world.linear.missingDocumentField;
+    if (missingField !== undefined) {
+      const [type, field] = missingField.split('.');
+      const selections = {
+        'Document.team': /nodes \{ team \{ id \} \}/,
+        'DocumentFilter.team': /filter: \{ team:/,
+        'DocumentCreateInput.teamId': /documentCreate\(input: \{[^}]*\bteamId:/,
+        'DocumentUpdateInput.teamId': /documentUpdate\([^)]*\bteamId:/,
+      };
+      if (selections[missingField].test(query)) {
+        const message = type === 'Document' ? `Cannot query field "${field}" on type "${type}".` :
+          `Field "${field}" is not defined by type "${type}".`;
+        return json(400, { errors: [{ message, extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }] });
+      }
+    }
     const refs = variables.refs as string[];
     const hidden = (world.linear.teamsHidden ?? 0) > 0;
     if (hidden) world.linear.teamsHidden = (world.linear.teamsHidden as number) - 1;
