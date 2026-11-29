@@ -6,7 +6,29 @@ export function placeLabel(place: Place): string {
 }
 
 /**
- * A table cell of untrusted text (a path, a title, an error) that GitHub
+ * A literal name in a GFM table. The table reads escaped pipes before parsing
+ * the code span. Size the delimiter to preserve backticks in the visible name.
+ */
+export function nameCell(name: string): string {
+  const text = name.replace(/[\r\n]+/g, ' ').replaceAll('|', '\\|');
+  // GitHub recognizes delimiters up to 80 backticks. Emit longer runs as
+  // literal characters between spans, so they cannot become delimiters.
+  return text.split(/(`{80,})/g).map((part, index) => (
+    index % 2 === 0 ? codeSpan(part) : '&#96;'.repeat(part.length)
+  )).join('');
+}
+
+function codeSpan(text: string): string {
+  if (text === '') return '';
+  let fence = 1;
+  for (const run of text.matchAll(/`+/g)) fence = Math.max(fence, run[0].length + 1);
+  const delimiter = '`'.repeat(fence);
+  const padded = text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text));
+  return padded ? `${delimiter} ${text} ${delimiter}` : `${delimiter}${text}${delimiter}`;
+}
+
+/**
+ * A table cell of untrusted prose, such as an error message, that GitHub
  * shows as itself: line breaks become spaces, a pipe stays inside the row,
  * and every character that could start Markdown or HTML (a link, an image,
  * a tag, an entity, a code span, emphasis, math, or GitHub's mentions and
