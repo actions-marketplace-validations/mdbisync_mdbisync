@@ -1011,6 +1011,7 @@ export const SUBJECTS: Record<string, Compute> = {
   'documents.icon': async (env) => (await target(env)).document?.icon ?? null,
   'documents.color': async (env) => (await target(env)).document?.color ?? null,
   'documents.state': async (env) => stateOf((await target(env)).document),
+  'documents.createdState': async (env) => stateOf(await documentById(env.ctx, observed(env.ctx, 'linear.created') as string)),
   'documents.comments': async (env) => commentsOf(env, (await target(env)).id),
   'documents.location': async (env) => placeOf(env.ctx, (await target(env)).document),
   'documents.bytes': async (env) => new Map([...(await env.view()).documents.values()].map((document) => [document.id, sha256(document.content ?? '')])),
@@ -1132,6 +1133,32 @@ export const SUBJECTS: Record<string, Compute> = {
   'input.unsyncedLinks': async (env) => linkMap(env, 'unsynced-git'),
   'input.relativeLinks': async (env) => linkMap(env, 'relative-git'),
   'capture.relativeLinks': async (env) => linkMap(env, 'relative-capture'),
+  'capture.targetRemoved': async (env) => {
+    const { path } = await target(env);
+    return ownResults(env.ctx).some(({report}) => {
+      const { value } = pathValue(report, ['capture', 'removed']);
+      return Array.isArray(value) && value.includes(path);
+    });
+  },
+  'capture.targetBlockedReasons': async (env) => {
+    const { path } = await target(env);
+    return sorted(new Set(ownResults(env.ctx).flatMap(({report}) => {
+      const { value } = pathValue(report, ['capture', 'blocked']);
+      if (!Array.isArray(value)) return [];
+      return value.filter((entry) => entry.path === path).flatMap((entry) =>
+        (entry.findings as Array<{reason?: string}>).flatMap(({reason}) => reason === undefined ? [] : [reason]));
+    })));
+  },
+  'capture.targetBlockedWhileWritingGitEdit': async (env) => {
+    const { path } = await target(env);
+    const edits = new Set(env.ctx.edits.filter((edit) => edit.side === 'git').map((edit) => edit.path));
+    return ownResults(env.ctx).some(({report}) => {
+      const { value: blocked } = pathValue(report, ['capture', 'blocked']);
+      const { value: updated } = pathValue(report, ['sync', 'updated']);
+      return Array.isArray(blocked) && blocked.some((entry) => entry.path === path)
+        && Array.isArray(updated) && updated.some((path) => edits.has(path));
+    });
+  },
   // Every link with a fragment to another synchronized document keeps its fragment on the document URL.
   'documents.supportedAnchorsPreserved': async (env) => {
     const view = await env.view();
@@ -2129,6 +2156,10 @@ export const SUBJECTS: Record<string, Compute> = {
 
   // --- writes and budget ----------------------------------------------------------------------
   'writes.linear': async (env) => documentWrites(env.ctx),
+  'writes.linearTrashRequests': async (env) => {
+    if (env.ctx.proxy === null) throw new EnvBlockedError('trash requests require the local Linear proxy');
+    return proxyRecordsSinceStart(env.ctx).filter((record) => record.operation === 'TrashDocument' && record.kind === 'mutation').length;
+  },
   'writes.git': async (env) => gitWrites(env.ctx),
   'writes.total': async (env) => documentWrites(env.ctx) + (await gitWrites(env.ctx)) + (await pullRequestsSinceStart(env.ctx)).length,
   'proxy.injectedOperations': async (env) => proxyRecordsSinceStart(env.ctx).filter((record) => record.injected).map((record) => record.operation),
