@@ -66,11 +66,13 @@ import {
 } from '../state/index.ts';
 import { type Checkpoint, checkpoint as testCheckpoint, testStopAfterDocuments } from '../test-hooks.ts';
 import { nameFixingHooks } from './fix-hooks.ts';
-import { type CreateChange, type Decided, type DocumentChange, type KeepChange, type SideFile, type TrashChange, alreadyMerged, changePath, mergedInitialRecord, filesOf, knownIdLookup, lastSynchronized, tipLeftOut, mergeLocally } from './merge.ts';
-import { addRecordedPlainFiles, signRepair, signedRepair, signedRepairs } from './pull-repairs.ts';
+import { type CreateChange, type Decided, type DocumentChange, type KeepChange, type SideFile, type TrashChange, alreadyMerged, changePath, mergedInitialRecord, filesOf, knownIdLookup, lastSynchronized, renamesBetween, tipLeftOut, mergeLocally } from './merge.ts';
+import { addRecordedPlainFiles, provenanceKnownTrailers, provenanceUnknownPathTrailer, readProvenanceHolds, signRepair, signedRepair, signedRepairs } from './pull-repairs.ts';
 import { clearRelease, dropUnverifiedReleases } from './release-provenance.ts';
 import { type ConflictNotices, noConflictNotices, reconcileDocumentMark, releasedHold } from './marks.ts';
 import { stableId } from './stable-id.ts';
+import { listPaths } from '../state/objects.ts';
+import { pathLinks } from '../initial-sync/provenance.ts';
 import { suspendedPaths } from './suspended.ts';
 import { matchesObservedBody, matchesVerifiedObservedBody, observedBlobs, observedFields, recordedTrailers, verifiedObservedDigest } from './recorded.ts';
 import { message } from '../messages.ts';
@@ -246,6 +248,7 @@ export async function writeTrackedToLinear(context: RunContext, options: WriteOp
   const signedIds = signedRepairs(ids, context.pushedKey);
   const frozen = suspendedPaths(ids);
   const plainFiles = new Map([...ids].map(([path, entry]) => [path, new Set(entry.plainFiles ?? [])]));
+  const holds = await readProvenanceHolds(git, linearTip, context.pushedKey);
   const releasing = [...ids.values()].some((entry) => entry.releaseBase !== undefined);
   for (const [path, entry] of ids) if (entry.suspended !== undefined) result.skipped.push({ path, reason: 'suspended' });
   const nothingNew = (await alreadyMerged(git, linearTip, tracked)) || (await mergedInitialRecord(git, linearTip, tracked));
@@ -324,6 +327,9 @@ export async function writeTrackedToLinear(context: RunContext, options: WriteOp
   const creates = merge.changes.filter((change): change is CreateChange => change.kind === 'create');
   // A document to restore keeps its own id; it is never adopted by title.
   const adoptable = await adoptableDocuments(creates.filter((change) => change.restore === undefined));
+  const { held, heldIds, movedFrom } = await heldDocuments(creates);
+  // A held document's repository-file links leave it out rather than upload a file a Linear member may have linked.
+  const unknownProvenance: ReadonlySet<string> = held;
   // A document restored where it already is (in that container's trash) adds nothing: the container counts it already.
   const restoresInPlace = (change: CreateChange) => {
     if (change.restore === undefined || change.restore.recreate !== undefined) return false;
@@ -530,7 +536,7 @@ export async function writeTrackedToLinear(context: RunContext, options: WriteOp
   };
   try {
     const plan = transformPlan();
-    for (const transform of transforms) await transform.prepare?.({ git, tracked: candidate, linear, plan, uploads, documentIds, plainFiles });
+    for (const transform of transforms) await transform.prepare?.({ git, tracked: candidate, linear, plan, uploads, documentIds, plainFiles, unknownProvenance });
     for (const transform of tipTransforms) await transform.prepare?.({ git, tracked: linearTip, linear: withoutUploads(linear), plan: { create: [], overwrite: [], trash: [], leftOut: [] }, uploads: tipUploads, documentIds, plainFiles });
     await findLinkedFileChanges();
 
@@ -701,6 +707,58 @@ export async function writeTrackedToLinear(context: RunContext, options: WriteOp
     function sortChanges(): void {
       merge.changes.sort((a, b) => compare(changePath(a), changePath(b)));
     }
+  }
+
+  /**
+   * The files held for unknown plain-link provenance (see `provenanceUnknownPathTrailer`): a held path, or where git
+   * moved it; the file the ids give a held document id, or a new file with the title of a listed document of a held
+   * id in its place. With the ids each hold came from, and the held paths each was moved from: those stay held too,
+   * so a later move from whichever path the record holds is followed, until the document is written.
+   */
+  async function heldDocuments(changes: readonly CreateChange[]) {
+    const held = new Set<string>();
+    const heldIds = new Map<string, Set<string>>();
+    const movedFrom = new Map<string, Set<string>>();
+    if (holds.paths.size === 0 && holds.ids.size === 0) return { held, heldIds, movedFrom };
+    const hold = (path: string, id?: string) => {
+      held.add(path);
+      if (id !== undefined) heldIds.set(path, (heldIds.get(path) ?? new Set()).add(id));
+    };
+    const moved = [...holds.paths].filter((path) => !merge.result.has(path));
+    const heldAtRecord = moved.length === 0 ? [] : await listPaths(git, linearTip as Oid, moved);
+    const renames = new Map<Oid, Map<string, string>>();
+    /** Where git moved a held file: from the record, or from the last tracked commit that held it (a held file the record does not hold moved before). */
+    const movedTo = async (path: string): Promise<string | undefined> => {
+      let base = linearTip as Oid;
+      if (!heldAtRecord.some((entry) => entry.path === path)) {
+        const removed = (await git.text(['rev-list', '-1', candidate, '--', `:(top,literal)${path}`])).trim();
+        if (removed === '') return undefined;
+        base = (await git.text(['rev-parse', `${removed}^`])).trim() as Oid;
+      }
+      if (!renames.has(base)) renames.set(base, await renamesBetween(git, base, candidate));
+      return renames.get(base)!.get(path);
+    };
+    for (const path of holds.paths) {
+      if (merge.result.has(path)) {
+        hold(path);
+        continue;
+      }
+      const to = await movedTo(path);
+      if (to !== undefined && merge.result.has(to)) {
+        hold(to);
+        movedFrom.set(to, (movedFrom.get(to) ?? new Set()).add(path));
+      }
+    }
+    for (const [path, entry] of ids) if (holds.ids.has(entry.id)) hold(path, entry.id);
+    for (const change of merge.changes) if (change.kind === 'keep' && change.from !== change.to && held.has(change.from)) hold(change.to, change.id);
+    for (const change of changes) {
+      const file = merge.result.get(change.path) as SideFile;
+      const title = file.title.normalize('NFC');
+      for (const document of containers.get(containerKey(context, file.place)) ?? []) {
+        if (holds.ids.has(document.id) && document.title.normalize('NFC') === title) hold(change.path, document.id);
+      }
+    }
+    return { held, heldIds, movedFrom };
   }
 
   /** Live, unmapped documents with the title of a new file in its place, from a run that created them and stopped. */
@@ -1194,6 +1252,16 @@ export async function writeTrackedToLinear(context: RunContext, options: WriteOp
       changes.set(path, oid === undefined ? null : (tipBlobs.get(oid) as Buffer));
     }
 
+    // A held document is written only when no plain link of it names a regular repository file now: each one it keeps
+    // names a path that is absent or not a regular file, and keeps its provenance unknown, so the file stays plain
+    // should one come back there after the hold is released.
+    for (const path of held) {
+      const entry = nextIds.get(path);
+      const file = merge.result.get(path);
+      if (!stored.has(path) || entry === undefined || file === undefined) continue;
+      const unresolved = pathLinks(path, splitFile(textOf(file)).body);
+      if (unresolved.length > 0) nextIds.set(path, {...entry, plainFiles: [...new Set([...entry.plainFiles ?? [], ...unresolved])]});
+    }
     const parents = merged ? [linearTip as Oid, tracked] : [linearTip as Oid];
     // The ids ref can be rebuilt from this first-parent history. A move changes
     // which repository paths a repaired relative link protects, even when
@@ -1202,9 +1270,14 @@ export async function writeTrackedToLinear(context: RunContext, options: WriteOp
     const plainTrailers = [...nextIds.values()].flatMap(entry => (entry.plainFiles ?? [])
       .filter(target => !previousPlain.get(entry.id)?.has(target))
       .map(target => `Plain-link: ${encodeURIComponent(entry.id)} ${encodeURIComponent(target)}`));
+    // A hold stays until the document is written; it follows the file where git moved it, and is kept by path.
+    const holdTrailers = [...held].sort(compare).flatMap((path) => stored.has(path)
+      ? [...provenanceKnownTrailers(path, heldIds.get(path)), ...[...movedFrom.get(path) ?? []].sort(compare).flatMap((from) => provenanceKnownTrailers(from))]
+      : holds.paths.has(path) ? [] : [provenanceUnknownPathTrailer(path)]);
+    const recordTrailers = [...plainTrailers, ...holdTrailers];
     const message = (merged ? MERGE_RECORD_MESSAGE : PARTIAL_RECORD_MESSAGE)
-      + (plainTrailers.length === 0 ? '' : `\n\n${plainTrailers.join('\n')}`);
-    const commit = await commitTree(git, { parents, base: merge.tree, changes, message, identity, skipIfUnchanged: plainTrailers.length === 0, sign: signObservation(context.pushedKey) });
+      + (recordTrailers.length === 0 ? '' : `\n\n${recordTrailers.join('\n')}`);
+    const commit = await commitTree(git, { parents, base: merge.tree, changes, message, identity, skipIfUnchanged: recordTrailers.length === 0, sign: signObservation(context.pushedKey) });
     if (merged) {
       for (const [path, entry] of nextIds) if (entry.releaseBase !== undefined) {
         clearRelease(entry);
