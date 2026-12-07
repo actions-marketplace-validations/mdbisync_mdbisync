@@ -1294,6 +1294,116 @@ describe('confirmed initial sync from git to Linear', () => {
       assert.equal(world.linear.documents.find((d) => d.id === id)?.content, written);
     });
 
+    // The stopped run wrote the folder's README; before the resume it fails a lint rule in git, or a person renames and edits its
+    // document in Linear (the run leaves the README out as changed during the run). Left out in git, its document stays
+    // the folder's one page and leaves the README's ids. One a person renamed is theirs: it keeps its title, is not the
+    // folder's page, and stays reserved for the README.
+    for (const change of ['left out in git', 'renamed and edited in Linear'] as const) {
+      const renamed = change === 'renamed and edited in Linear';
+      it(`${renamed ? 'leaves' : 'keeps'} a written README's document ${renamed ? 'to the first sync' : "as its folder's only page"} when the README is ${change} on resume`, async () => {
+        await fixture.seed(NESTED);
+        const world = fakeWorld();
+        const hooks = { MDBISYNC_TEST_HOOKS: '1', MDBISYNC_TEST_HOOKS_DIR: join(fixture.root, 'hooks'), MDBISYNC_TEST_STOP_AFTER_DOCUMENTS: '3' };
+        Object.assign(process.env, hooks);
+        try {
+          assert.equal((await run(world)).report.code, 'stopped');
+        } finally {
+          for (const name of Object.keys(hooks)) delete process.env[name];
+        }
+        const page = (await readIds())['eng/0/README.md']?.id as string;
+        assert.ok(world.linear.documents.some((d) => d.id === page), 'the README was not written');
+        if (change === 'left out in git') await fixture.seed({ 'eng/0/README.md': `# Zero\n\nThe folder.[^1] ${CANARY}\n\n[^1]: A source.\n` });
+        else {
+          const document = world.linear.documents.find((d) => d.id === page)!;
+          document.title = 'Zero, renamed';
+          document.content = `Edited. ${CANARY}`;
+          touch(document);
+        }
+
+        const { result } = await run(world);
+        assert.equal(result.exitCode, 0, result.stderr);
+        const ids = await readIds();
+        const reserved = Object.values(JSON.parse(await show('refs/mdbisync/ids:reserved-ids.json').catch(() => '{}')) as Record<string, string>);
+        const folderPage = (JSON.parse(await show('refs/mdbisync/ids:folders.json')) as Record<string, { id: string }>)['eng/0']?.id;
+        const live = world.linear.documents.filter((d) => d.trashed !== true);
+        assert.equal(Object.values(ids).some((entry) => entry.id === page), false);
+        if (renamed) {
+          assert.deepEqual([reserved.includes(page), folderPage === page], [true, false]);
+          assert.deepEqual(live.filter((d) => d.id === page).map((d) => d.title), ['Zero, renamed']);
+          assert.equal(live.find((d) => d.id === ids['eng/0/A.md']?.id)?.parentDocumentId, folderPage);
+          return;
+        }
+        assert.equal(reserved.includes(page), false);
+        assert.equal(folderPage, page);
+        assert.deepEqual(live.filter((d) => d.title === '0' || d.id === page).map((d) => d.id), [page]);
+        assert.equal(live.find((d) => d.id === ids['eng/0/A.md']?.id)?.parentDocumentId, page);
+      });
+    }
+
+    // A folder `eng/0/A/` added beside `eng/0/A.md` gives its page the child's title: the child is left out, and its
+    // waiting document cannot go under the folder's page.
+    // Only one that holds nothing but the stopped run's write goes: an edit, a comment or a page under it keeps it.
+    // A person's own document (one the unfinished run overwrote) is never this app's to trash.
+    for (const side of ['unchanged', 'edited in Linear', 'commented on in Linear', 'given a page under it in Linear', 'created by a person'] as const) {
+      it(`${side === 'unchanged' ? 'trashes' : 'keeps'} a colliding child's waiting document when it is ${side} since the stop`, async () => {
+        await fixture.seed(NESTED);
+        const world = fakeWorld();
+        const hooks = { MDBISYNC_TEST_HOOKS: '1', MDBISYNC_TEST_HOOKS_DIR: join(fixture.root, 'hooks'), MDBISYNC_TEST_STOP_AFTER_DOCUMENTS: '2' };
+        Object.assign(process.env, hooks);
+        try {
+          assert.equal((await run(world)).report.code, 'stopped');
+        } finally {
+          for (const name of Object.keys(hooks)) delete process.env[name];
+        }
+        const child = (await readIds())['eng/0/A.md']?.id as string;
+        await fixture.seed({ 'eng/0/A/README.md': `# A folder\n\nCollides. ${CANARY}` });
+        if (side === 'edited in Linear') {
+          const document = world.linear.documents.find((d) => d.id === child)!;
+          document.content = `Edited. ${CANARY}`;
+          touch(document);
+        }
+        if (side === 'created by a person') world.linear.documents.find((d) => d.id === child)!.creatorId = 'a-person';
+        if (side === 'commented on in Linear') world.linear.comments.set('a-reader', { documentContentId: `content-${child}`, body: 'A question.', userId: 'a-person' });
+        // A person adds a page under it after the run's listing, as the run reads it once more before the trash.
+        let added = false;
+        const addPage = (fetch: typeof globalThis.fetch): typeof globalThis.fetch => async (input, init) => {
+          let request: { operationName?: string; variables?: { childParents?: string[] } } = {};
+          try {
+            request = JSON.parse(String(init?.body ?? '{}')) as typeof request;
+          } catch {
+            // Not a GraphQL request (the token request is a form).
+          }
+          const { operationName, variables } = request;
+          if (side === 'given a page under it in Linear' && !added && operationName === 'GetDocument' && variables?.childParents?.includes(child) === true) {
+            added = true;
+            const document = world.linear.documents.find((d) => d.id === child)!;
+            world.linear.documents.push({ id: 'under-child', title: 'Notes', teamId: document.teamId as string, parentDocumentId: child, createdAt: '2026-01-01T00:00:03Z', content: `Notes. ${CANARY}` });
+          }
+          return fetch(input, init);
+        };
+
+        const dry = await run(world, { MDBISYNC_CONFIRM: 'false' });
+        assert.equal(dry.result.exitCode, 0, dry.result.stderr);
+        assert.deepEqual((dry.report as { summary?: { plan: { trashForLeftOut?: string[] } } }).summary?.plan.trashForLeftOut, ['eng/0/A.md']);
+        const { result, report } = await run(world, {}, addPage);
+        assert.equal(result.exitCode, 0, result.stderr);
+        assert.equal(added, side === 'given a page under it in Linear');
+        const trashed = world.linear.documents.find((d) => d.id === child)?.trashed === true;
+        assert.deepEqual([trashed, report.initialSync?.trashedForLeftOut ?? []], side === 'unchanged' ? [true, ['eng/0/A.md']] : [false, []]);
+        if (side === 'unchanged') assert.match(await readFile(summaryFile(), 'utf8'), /`eng\/0\/A\.md`.*Linear's trash/);
+        if (side !== 'unchanged' && side !== 'edited in Linear') return;
+        for (let syncs = 0; syncs < 2; syncs += 1) {
+          const sync = await runCli(['sync'], { env: env({ MDBISYNC_DIRECTION: '', MDBISYNC_CONFIRM: '' }), cwd, fetch: fakeFetch(world), checkClock: virtualCheckClock() });
+          assert.equal(sync.exitCode, 0, sync.stderr);
+        }
+        // Unchanged, no copy comes back to git; edited, the document's text is kept in a file of its own.
+        const at = Object.entries(await readIds()).filter(([, entry]) => entry.id === child).map(([path]) => path);
+        if (side === 'unchanged') assert.deepEqual(at, []);
+        else assert.match(at[0] ?? '', /~[0-9a-f]+\.md$/);
+        assert.equal((await show('main:eng/0/A.md')).trimEnd(), body('eng/0/A.md'));
+      });
+    }
+
     it('keeps the child\'s document out of another file when the child\'s file is left out on resume', async () => {
       await fixture.seed(NESTED);
       const world = fakeWorld();

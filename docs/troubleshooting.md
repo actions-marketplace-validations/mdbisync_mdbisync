@@ -389,6 +389,23 @@ and its comment says to resolve the conflict in git's `README.md`. The mark
 clears once git's README has no markers or is removed. Once the README can
 be written, the page takes git's text again.
 
+A file a resumed initial sync leaves out may already have a document: the
+run it continued created one at the top level of the team or project, to
+wait for its folder's page. When neither the file nor the document changed
+since, the run keeps that document as the file's (under its folder's page),
+or, when the file's title collides there (`duplicate-title`), moves it to
+Linear's trash and names it in the job summary: a fresh run would have
+given that file no document, and the trash keeps it restorable. The dry run
+names each such document as one to move to the trash. The run reads the
+document again right before the trash and keeps it when a person created it,
+renamed or moved it, or put a comment or a page under it. When either side changed, the first sync takes the
+document in at a path of its own beside the file, so neither text is lost.
+
+A folder's `README.md` the stopped run wrote and a resumed run leaves out
+keeps its document as the folder's page. A person who renamed or moved that
+document since made it their own: it stays as it is, the folder gets a page
+of its own, and the first sync takes the document in.
+
 | Rule | Meaning | What to do |
 | --- | --- | --- |
 | `duplicate-title` | Two or more files map to one document title (their names differ only in letter case or Unicode normalization). | Rename all but one of them. |
@@ -606,6 +623,8 @@ document named.
 | `CreateDocument: the page kept for <folder> is in trash or archived` | The page an earlier run made for `<folder>` (or kept for it when git moved the folder) is in trash or archived. The run does not take that document as the folder's page, and the files under the folder wait. Restore the document from trash, or unarchive it, if it is the folder's page; otherwise report it. |
 | `<operation>: Linear reported another page without a cursor`, `<operation>: Linear reported success: false` | Linear answered in a way the run cannot use. Run again; report it if it repeats. |
 | `Linear did not return the child page check` | The run could not verify whether a document had child pages, so the document stays in Linear. Run again and report it if it repeats. |
+| `Linear did not return the comment check` | The run could not verify whether a document had comments, so the document stays in Linear. Run again and report it if it repeats. |
+| `Linear did not return who the app is` | The run could not verify that its app created a document, so the document stays in Linear. Run again and report it if it repeats. |
 | `Could not create <project> in Linear (<reason>). Check its name and the app’s access, including any renamed or archived project, then run again.` | The job summary names the affected project and team. |
 | `Linear did not confirm project creation`, `Linear returned a different name for the created project` | Check the mapped team in Linear. If the project exists, verify its exact name against the folder's `linear-project` annotation before retrying. |
 | `oauth.token: Linear refused the token request (<reason>)` | Linear refused the app's credentials; see `linear-credential-failed`. |
