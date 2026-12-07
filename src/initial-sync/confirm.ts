@@ -301,6 +301,20 @@ export async function confirmInitialSync(context: RunContext, options: ConfirmOp
     // The folder's page now, no file's document: it leaves `ids` before the next push.
     for (const [recorded, entry] of ids) if (entry.id === documentId) ids.delete(recorded);
   };
+  /**
+   * A folder text's document the stopped run created, as its folder's page when the run leaves the text out: only one
+   * that still waits as that run left it, with its folder's title, under its parent folder's page, at the top level
+   * for a folder at the top of its zone, or at the top level when the plan adopted it there (it holds the title that
+   * run gave it, in its place). One a person renamed or moved
+   * is theirs as it is, kept reserved for the text, and the first sync takes it in where it is.
+   */
+  const keepCreatedPage = (path: string, document: LinearDocument) => {
+    const own = parentFolders.get(textFolders.get(path) ?? '');
+    const above = own?.parent ?? null;
+    const abovePage = above === null ? undefined : folders.get(above)?.id ?? ids.get(folderTexts.get(above) ?? '')?.id;
+    if (own !== undefined && document.title.normalize('NFC') === own.title.normalize('NFC')
+      && (document.parentId === null ? above === null || adoptedIds.get(path) === document.id : document.parentId === abovePage)) keepMatchedPage(path, document.id);
+  };
   // A page git now gives a file (a README added to its folder) is that file's document: its folder entry goes.
   const filed = new Set(plan.overwrite.map((entry) => entry.documentId));
   for (const [folder, entry] of folders) if (filed.has(entry.id)) folders.delete(folder);
@@ -670,16 +684,8 @@ export async function confirmInitialSync(context: RunContext, options: ConfirmOp
           result.leftOutAtWrite.push({ path, rule: 'changed-during-run' });
           skippedTitles.add(fileKey(item.entry.place, path));
           createdBefore.add(path);
-          // A folder's text keeps that document as its folder's page, as on every other leave-out: no second page. Only
-          // one that still waits as the stopped run left it, at the top level with its folder's title: one a person
-          // renamed or moved is theirs as it is, kept reserved for the text, and the first sync takes it in where it is.
-          const own = parentFolders.get(textFolders.get(path) ?? '');
-          const above = own?.parent ?? null;
-          const abovePage = above === null ? undefined : folders.get(above)?.id ?? ids.get(folderTexts.get(above) ?? '')?.id;
-          if (own !== undefined && document.title.normalize('NFC') === own.title.normalize('NFC')
-            // At the top level only while its parent folder has no page: it waits there as the stopped run left it. One
-            // a person moved up from under that page is theirs.
-            && (document.parentId === null ? abovePage === undefined : document.parentId === abovePage)) keepMatchedPage(path, document.id);
+          // A folder's text keeps that document as its folder's page, as on every other leave-out: no second page.
+          keepCreatedPage(path, document);
           continue;
         }
         if (!beforeWriteReached) {
@@ -740,20 +746,41 @@ export async function confirmInitialSync(context: RunContext, options: ConfirmOp
           await reconcileMark(path, updated, hash, document);
         }
       } catch (error) {
+        // A folder's text left out here keeps its document as its folder's page: the one the plan matched, or the one
+        // the stopped run created for it.
+        // Not one this run wrote before the error (a mark after the write): that document is the text's. The created
+        // one is read again, as a person may have renamed or moved it since the plan read it.
+        const keepPage = async () => {
+          if ([result.created, result.overwritten, result.unchanged].some((paths) => paths.includes(path))) return;
+          if (item.kind === 'overwrite') {
+            keepMatchedPage(path, item.entry.documentId);
+            return;
+          }
+          if (document === undefined || !textFolders.has(path)) return;
+          let current: LinearDocument | null;
+          try {
+            current = await linear.getDocument(document.id);
+          } catch (readError) {
+            // Not read: the folder gets a page of its own, and the document stays reserved for the text.
+            if (readError instanceof LinearError) return;
+            throw readError;
+          }
+          if (current !== null && !current.trashed && current.archivedAt === null) keepCreatedPage(path, current);
+        };
         if (error instanceof MarkdownLimitError) {
           result.leftOutAtWrite.push({path, rule: 'markdown-complexity'});
-          if (item.kind === 'overwrite') keepMatchedPage(path, item.entry.documentId);
+          await keepPage();
           continue;
         }
         if (error instanceof LeaveOutError) {
           result.leftOutAtWrite.push(error.files.length > 0 ? { path, rule: error.rule, files: [...error.files] } : { path, rule: error.rule });
-          if (item.kind === 'overwrite') keepMatchedPage(path, item.entry.documentId);
+          await keepPage();
           continue;
         }
         if (error instanceof DocumentTooLongError) {
           // Refused before any request: the body grew past Linear's limit in a transform.
           result.leftOutAtWrite.push({ path, rule: 'content-too-long' });
-          if (item.kind === 'overwrite') keepMatchedPage(path, item.entry.documentId);
+          await keepPage();
           continue;
         }
         if (error instanceof LinearStoppedError) {
