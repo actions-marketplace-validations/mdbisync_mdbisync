@@ -172,6 +172,8 @@ describe('planZoneMigration', () => {
     assert.deepEqual(plan.steps.filter((step) => step.id === idOf('guides/install.md')).map((step) => [step.parentId, step.after]), [[idOf('guides/README.md'), []]]);
     assert.ok(plan.steps.some((step) => step.id === idOf('notes/a.md')));
     assert.equal(plan.remaining, 1);
+    // The folder is named as deferred: the writer keeps its files' moves and its record until the page is corrected.
+    assert.deepEqual(plan.deferred, ['guides']);
   });
 
   it('counts only what differs below a folder whose own correction waits', () => {
@@ -181,6 +183,7 @@ describe('planZoneMigration', () => {
     const plan = planZoneMigration({ ...world, listed }, MIGRATION_STEPS_PER_RUN, counter());
     assert.deepEqual(plan.steps, []);
     assert.equal(plan.remaining, 1);
+    assert.deepEqual(plan.deferred, ['guides']);
   });
 
   it('leaves a file whose create a stopped run reserved to the ordinary writer', () => {
@@ -302,10 +305,10 @@ describe('planZoneMigration', () => {
     listed.set(idOf('x%2Fy/page.md'), { ...listed.get(idOf('x%2Fy/page.md'))!, parentId: 'parent', title: 'page' });
     const plan = planZoneMigration({ ...world, listed, folders: new Map([['x%2Fy', 'parent']]) }, MIGRATION_STEPS_PER_RUN, counter());
     assert.deepEqual(plan.steps, []);
-    // A folder page whose title no longer names its folder takes the folder's name.
+    // A folder page whose title no longer names its folder takes the title that folder name is written for.
     listed.set('parent', { ...listed.get('parent')!, title: 'other' });
     const renamed = planZoneMigration({ ...world, listed, folders: new Map([['x%2Fy', 'parent']]) }, MIGRATION_STEPS_PER_RUN, counter());
-    assert.deepEqual(renamed.steps.map((step) => [step.id, step.title]), [['parent', 'x%2Fy']]);
+    assert.deepEqual(renamed.steps.map((step) => [step.id, step.title]), [['parent', 'x/y']]);
   });
 
   it('keeps a folder page whose folder name ends in `.md`', () => {

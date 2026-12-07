@@ -323,6 +323,13 @@ this time:
 | `pull-repair-pending` | Waiting for the pull request carrying its image or link repair to merge. |
 | `suspended` | Waits for its suspended changes to reach the main branch. |
 | `renamed-to-unwritable` | Its file was renamed to one that is in conflict or left out; the document stays as it is until that is fixed. |
+| `parent-waiting` | Its folder's page in Linear is not in place yet; a later run writes it once the page is. |
+| `pages-remain` | Pages are still under it in Linear; a later run sends it to the trash once they are gone. |
+
+A skipped folder (`<folder>` or `<folder>/`) marked `edited-in-linear` is one
+whose page was renamed, put under another page, or moved to another project
+or team since the run read it. The run does not move, rename or trash that
+page, and the folder's files wait until the next capture takes the change in.
 
 None needs action unless the same document stays skipped.
 
@@ -570,6 +577,8 @@ document named.
 | `<operation>: <field> is <n> characters, Linear accepts at most <limit>` | A title or text is too long for Linear; see `title-too-long` and `content-too-long`. |
 | `<operation>: written, but reading back the stored record failed` | Linear took the write but the read that confirms it failed. The next run checks it. |
 | `<operation>: written, but the document was edited before its lost answer was recovered` | Linear created the document but its answer was lost, and someone edited the document before the run read it back. The run does not record that text as its own write: a sync skips the file as `edited-in-linear`, an initial sync leaves it out as `changed-during-run`, and the next sync takes the edit in. |
+| `CreateDocument: the page kept for <folder> is outside the synchronized projects and teams` | The record names a document for `<folder>` that is not in any project or team the sync maps. The run does not move that document in, and the files under the folder wait. Move the document back into the folder's project or team if it is the folder's page; otherwise report it. |
+| `CreateDocument: the page kept for <folder> is in trash or archived` | The page an earlier run made for `<folder>` (or kept for it when git moved the folder) is in trash or archived. The run does not take that document as the folder's page, and the files under the folder wait. Restore the document from trash, or unarchive it, if it is the folder's page; otherwise report it. |
 | `<operation>: Linear reported another page without a cursor`, `<operation>: Linear reported success: false` | Linear answered in a way the run cannot use. Run again; report it if it repeats. |
 | `Could not create <project> in Linear (<reason>). Check its name and the app’s access, including any renamed or archived project, then run again.` | The job summary names the affected project and team. |
 | `Linear did not confirm project creation`, `Linear returned a different name for the created project` | Check the mapped team in Linear. If the project exists, verify its exact name against the folder's `linear-project` annotation before retrying. |

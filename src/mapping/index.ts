@@ -27,6 +27,7 @@ export {
   loadMapping,
   mapFiles,
   placeOf,
+  zoneFolder,
   titleKey,
 } from './mapping.ts';
 export {
@@ -39,6 +40,7 @@ export {
   childFolder,
   folderNesting,
   folderTextPath,
+  folderTitle,
   generatedHeading,
   isGeneratedHeading,
   isParentFolder,
