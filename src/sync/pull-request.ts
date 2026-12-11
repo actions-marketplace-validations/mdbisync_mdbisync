@@ -60,6 +60,8 @@ import {
   type StateSnapshot,
   branchRef,
   pushAtomic,
+  listTree,
+  placeEntries,
   readIds,
   readSyncPushed,
   stateRef,
@@ -67,12 +69,14 @@ import {
   showCommit,
   isAncestor,
 } from '../state/index.ts';
-import { HOLD_MARK_LIMIT, type HoldMarksResult, type HoldWriteFailure, LINEAR_MESSAGE_LENGTH, linkTarget, plainLine } from './hold.ts';
+import { HOLD_MARK_LIMIT, type HoldMarksResult, type HoldWriteFailure, LINEAR_MESSAGE_LENGTH, linkTarget, singleLine } from './hold.ts';
 import { CHECKS_MISSING_ADVICE, DEFAULT_CHECK_DEADLINE_MINUTES, checkExpectation, checksAgain, checksAgainTrailer, checksMissing, codeNames, expectedChecks, headNote, missingText, headSince, pastDeadline, readMainVerdict, readRedMainNote, redMainNote, type RedMainHold, type RequiredCheck } from './deadline.ts';
-import { LaneMoved, LaneConflict, commitLaneIds, maintainSuspended, suspendBatch, suspendedPaths, type SuspendedResult } from './suspended.ts';
-import { knownIdLookup, mergeWithMarkers, takePaths, treeCommit } from './merge.ts';
+import { LaneBasesUnknown, LaneEpisodesUnverified, LaneMoved, LaneConflict, commitLaneIds, maintainSuspended, suspendBatch, suspendedPaths, type SuspendedResult } from './suspended.ts';
+import { dropUnverifiedReleases } from './release-provenance.ts';
+import { cleanMergeAfterHookFixes, knownIdLookup, mergeBaseOf, mergeWithMarkers, takePaths, treeCommit } from './merge.ts';
+import { onlyHookFixes } from './fix-hooks.ts';
 import { destinationHolds, mergedHead, type MisplacedMerge, verifyMerge } from './merge-destination.ts';
-import { checkPushScope, UnverifiedHead, oneLine, unverifiedList, unverifiedNote, unverifiedPaths, withUnverifiedNote } from './head-check.ts';
+import { checkPushScope, codePath, DescriptionTooLong, UnverifiedHead, fittedDescription, fitting, oneLine, unverifiedList, unverifiedNote, unverifiedPaths, withUnverifiedNote } from './head-check.ts';
 import { message } from '../messages.ts';
 import { recordsUnmergedMove } from './tracked-places.ts';
 import { type PullRequestCode } from '../codes.ts';
@@ -88,8 +92,6 @@ export const TRACKED_MERGE_MESSAGE = 'Merge the tracked branch into the sync bra
 export const CHECKS_AGAIN_MESSAGE = 'Run the checks again on the sync branch';
 /** GitHub's reason for a merge it refuses because the head conflicts with the base ("Pull Request has merge conflicts"). */
 const CONFLICT_REFUSAL = /merge conflict/i;
-/** Paths listed in the pull request's description; the rest are counted. */
-const LISTED_PATHS = 200;
 
 export interface PullRequestOptions {
   config: StateConfig;
@@ -161,6 +163,9 @@ export interface PullRequestResult {
    * - `push-rejected`: the remote refused the push to the sync branch for a reason other than a moved ref (a rule, a hook); `reason` holds git's words. A setup error: a person lets the App push to it.
    * - `head-unverified`: the merge would change files other than synchronized documents and their assets (`unverified`); the sync leaves the pull request to a person.
    * - `suspended-asset-discovery`: the sync could not safely collect a suspended batch's assets and leaves the batch in place.
+   * - `suspended-bases-unknown`: the suspended branch's head is not one the sync recorded its bases for; a setup error, a person rebuilds the lane.
+   * - `suspended-episode-unverified`: a suspended document's state is not one the sync signed while the suspended branch exists; a setup error, a person rebuilds the lane.
+   * - `description-too-long`: the hidden notes of a pull request's description, which name the checks its head must pass, do not fit in GitHub's limit even with the file lists cut to their counts. The sync never cuts them; a setup error, a person shortens or reduces the check names.
    * - `merge-misplaced`: GitHub merged the pull request somewhere other than on the tracked branch commit the sync checked (`misplaced`): its base or the tracked branch changed between the sync's last read and the merge. A setup error: a person checks the branch that took the merge.
    */
   code?: PullRequestCode;
@@ -196,6 +201,10 @@ export interface PullRequestFailure {
   message: string;
 }
 
+const EPISODE_UNVERIFIED_ADVICE = "The sync did not sign the suspended state of these documents: it was written by a version before the sync signed it, by someone else, or under another `linear-client-secret`. They stay suspended, with every path that state lists, and nothing else of it is used. Delete the suspended branch; the next run builds it again from the tracked branch and Linear, and signs it.";
+const DESCRIPTION_TOO_LONG_ADVICE = "GitHub takes 65,536 characters, and the sync keeps the name and publisher of each check in a hidden note there, as the merge depends on them. Use fewer or shorter check names (a matrix job's name holds each of its values). The names that ran on earlier heads stay expected until the sync pushes on a head where only the new names ran; each push of the sync takes a Linear change or the tracked branch merged in.";
+const BASES_UNKNOWN_ADVICE = "The suspended branch's head is not one the sync recorded its merge bases for: someone reset or replaced the branch, the state was written by a version before the sync signed its pushes, or `linear-client-secret` changed. Its documents stay suspended. Delete the suspended branch; the next run builds it again from the tracked branch and Linear.";
+
 export function pullRequestFailure(result: PullRequestResult | undefined): PullRequestFailure | null {
   // A merge that landed where the sync did not check it comes first: it already changed a branch.
   const misplaced = result?.misplaced ?? result?.suspended?.misplaced;
@@ -208,6 +217,9 @@ export function pullRequestFailure(result: PullRequestResult | undefined): PullR
   // Either lane's head that waits for a person, after the endings above and before a lane that only needs another run.
   const unverified = result?.unverified ?? result?.suspended?.unverified;
   if (unverified !== undefined) return {kind:'setup', code:'head-unverified', message:message('pull-request.head-unverified', {code:'head-unverified', files:unverifiedList(unverified)})};
+  if (result?.code === 'suspended-episode-unverified' || result?.suspended?.code === 'suspended-episode-unverified') return { kind: 'setup', code: 'suspended-episode-unverified', message: message('pull-request.suspended-episode-unverified', { code: 'suspended-episode-unverified', documents: unverifiedList(result.suspended?.episodes ?? []) }) };
+  if (result?.code === 'suspended-bases-unknown' || result?.suspended?.code === 'suspended-bases-unknown') return { kind: 'setup', code: 'suspended-bases-unknown', message: message('pull-request.suspended-bases-unknown', { code: 'suspended-bases-unknown' }) };
+  if (result?.code === 'description-too-long' || result?.suspended?.code === 'description-too-long') return { kind: 'setup', code: 'description-too-long', message: message('pull-request.description-too-long', { code: 'description-too-long' }) };
   if (result?.code === 'push-rejected') return { kind: 'setup', code: result.code, message: message('pull-request.push-rejected', { code: result.code, reason: result.reason ?? '' }) };
   if (result?.code === 'github-failed' && !transientGitHubFailure(result)) {
     return { kind: 'setup', code: result.code, message: message('pull-request.github-refused', { code: result.code, status: String(result.status) }) };
@@ -254,7 +266,10 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
     if (error instanceof UnverifiedHead) suspended = { paths: [...suspendedPaths(await readIds(git, options.state.ids))].sort(), checks: [], code: 'head-unverified', unverified: error.paths };
     const code = error instanceof LaneMoved ? 'state-moved' : error instanceof LaneConflict ? 'conflict' : error instanceof PullRequestError ? 'github-failed' : undefined;
     if (error instanceof PullRequestError) suspended = { paths: [...suspendedPaths(await readIds(git, options.state.ids))].sort(), checks: [], code: 'github-failed', ...(error.status === undefined ? {} : {status:error.status}), ...(error.rateLimited ? { rateLimited: true as const } : {}) };
+    else if (error instanceof LaneEpisodesUnverified) suspended = { paths: [...suspendedPaths(await readIds(git, options.state.ids))].sort(), checks: [], code: 'suspended-episode-unverified', episodes: error.paths };
+    else if (error instanceof LaneBasesUnknown) suspended = { paths: [...suspendedPaths(await readIds(git, options.state.ids))].sort(), checks: [], code: 'suspended-bases-unknown' };
     else if (error instanceof LaneConflict) suspended = { paths: [...suspendedPaths(await readIds(git, options.state.ids))].sort(), checks: [], conflicts: error.paths };
+    else if (error instanceof DescriptionTooLong) suspended = { paths: [...suspendedPaths(await readIds(git, options.state.ids))].sort(), checks: [], code: 'description-too-long' };
     else if (code === undefined && !(error instanceof UnverifiedHead)) throw error;
     else if (code !== undefined) return { needed: false, pullRequest: null, branchMoved: false, checks: null, merged: null, paths: [], marked: [], decided: [], code };
   }
@@ -284,7 +299,8 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
   // Mask before merging, so frozen paths cannot conflict or restart normal checks.
   const laneLinear = frozen.size === 0 ? linear : await treeCommit(git, await takePaths(git, linear, sync ?? tracked, frozen), linear);
   const trackedTree = await git.revParse(`${tracked}^{tree}`);
-  const wanted = await mergedTree(git, tracked, laneLinear);
+  // A CI fix of Linear's earlier text that a later capture changed again is no conflict: the capture's text is wanted.
+  const wanted = await cleanMergeAfterHookFixes(git, laneLinear, tracked);
   if (wanted === null) return { ...result, needed: true, code: 'conflict' };
   result.needed = wanted !== trackedTree;
 
@@ -365,14 +381,18 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
     let hold = held !== null && held.head === sync ? held : null;
     let headTree = await mergedTree(git, tracked, head);
     // A held head takes in the tracked tip only once that tip passes (below), never for GitHub's sake.
-    if (headTree === null || (hold === null && (await needsTrackedMerge(git, tracked, head, noted)))) {
+    // Linear's text for a folder page whose README git left out (`overLeftOut`) meets git's README as a conflict on
+    // this branch, so the pull request never takes it in place of git's text. Only while the branch holds Linear's
+    // text as captured: once it holds the conflict, it merges as any other file.
+    const overLeftOut = options.state.ids === null ? new Map<string, Guarded>() : await overLeftOutProposed(git, await readIds(git, options.state.ids), head, linear, tracked);
+    if (headTree === null || (hold === null && (overLeftOut.size > 0 || await needsTrackedMerge(git, tracked, head, noted)))) {
       // Pending edits on the sync branch and a later tracked-branch edit change
       // the same lines: the tracked branch is merged into the sync branch, both
       // versions between conflict markers, so the pull request can merge. The
       // same when only rename detection merges them, or GitHub refused this
       // head as conflicting: the merge commit pairs the rename, so GitHub's
       // merge is trivial.
-      const merged = await merger(head, tracked, [head, tracked], TRACKED_MERGE_MESSAGE);
+      const merged = await merger(head, tracked, [head, tracked], TRACKED_MERGE_MESSAGE, overLeftOut);
       // A conflicting file that cannot hold markers (it is no document) waits for a person.
       if (merged === null) return { ...result, code: 'conflict' };
       head = merged.head;
@@ -385,7 +405,8 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
       const verdict = await readMainVerdict(github, tracked, hold.checks);
       // Only a tip that ran those checks and passed them: one whose CI has not registered them yet proves nothing.
       if (verdict.state === 'clear' && verdict.passed) {
-        const merged = await merger(head, tracked, [head, tracked], TRACKED_MERGE_MESSAGE);
+        // The same READMEs as above, which the hold kept from that merge.
+        const merged = await merger(head, tracked, [head, tracked], TRACKED_MERGE_MESSAGE, overLeftOut);
         if (merged === null) return { ...result, code: 'conflict' };
         head = merged.head;
         addResolution(resolved, merged);
@@ -420,8 +441,12 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
     }
     if (head !== sync && pushUnverified.length > 0) {
       if (sync !== null) {
-        const {pullRequest, opened} = await ensurePullRequest(github, {head: config.syncBranch, base: config.trackedBranch, title: SYNC_PULL_REQUEST_TITLE, body: withUnverifiedNote(open?.body ?? '', pushUnverified)});
-        result.pullRequest = {number: pullRequest.number, url: pullRequest.url, opened};
+        // A description that cannot hold the note is not sent: the head waits for a person either way.
+        const body = fitting(() => withUnverifiedNote(open?.body ?? '', pushUnverified));
+        if (body !== undefined) {
+          const {pullRequest, opened} = await ensurePullRequest(github, {head: config.syncBranch, base: config.trackedBranch, title: SYNC_PULL_REQUEST_TITLE, body});
+          result.pullRequest = {number: pullRequest.number, url: pullRequest.url, opened};
+        }
       }
       return {...result, code: 'head-unverified', unverified: pushUnverified};
     }
@@ -468,9 +493,10 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
       if (verdict.state === 'red') {
         result.redMain = verdict.checks;
         const hold: RedMainHold = { head, main: tracked, checks: verdict.checks.map(({ name }) => name) };
-        const body = pullRequestBody(result.paths, earlier, { head, since, held: hold, checks: expected.observed, rewriteNotes, recordMove });
+        // A hold note that no longer fits is not written, as one GitHub refused.
+        const body = fitting(() => pullRequestBody(result.paths, earlier, { head, since, held: hold, checks: expected.observed, rewriteNotes, recordMove }));
         try {
-          if (body !== pullRequest.body) await updatePullRequest(github, pullRequest.number, { title: SYNC_PULL_REQUEST_TITLE, body });
+          if (body !== undefined && body !== pullRequest.body) await updatePullRequest(github, pullRequest.number, { title: SYNC_PULL_REQUEST_TITLE, body });
         } catch (error) {
           // The hold is what this run reports; an unrecorded note is written again by the next run.
           if (!(error instanceof PullRequestError)) throw error;
@@ -528,8 +554,10 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
       // this head. It is not noted, so a later run that meets it again does not take it for a repeated refusal.
       if (mergeInProgress(merge)) return { ...refused, code: 'merge-refused' };
       if (earlier !== null && earlier.status === refusal.status && earlier.reason === refusal.reason) return { ...refused, code: 'merge-blocked' };
+      // A refusal note that no longer fits is not written, as one GitHub refused.
+      const body = fitting(() => pullRequestBody(result.paths, refusal, { head, since, held: stillHeld, checks: expected.observed, rewriteNotes, recordMove }));
       try {
-        await updatePullRequest(github, pullRequest.number, { title: SYNC_PULL_REQUEST_TITLE, body: pullRequestBody(result.paths, refusal, { head, since, held: stillHeld, checks: expected.observed, rewriteNotes, recordMove }) });
+        if (body !== undefined) await updatePullRequest(github, pullRequest.number, { title: SYNC_PULL_REQUEST_TITLE, body });
       } catch (error) {
         // The refusal is what this run reports; an unrecorded note only means a later run notes it again.
         if (!(error instanceof PullRequestError)) throw error;
@@ -543,11 +571,18 @@ async function pullRequestStep(context: RunContext, options: PullRequestOptions 
     if (merge.late === true && !(await mergedHead(git, merge.sha, head))) return { ...result, code: 'state-moved' };
     result.merged = merge.sha;
     result.pullRequest = null;
+    // The rest of the run takes in the tracked branch at this merge, as the suspended lane does at its own: Linear's
+    // state then holds the merged head, and the next sync branch shares one merge base with the tracked branch.
+    context.fetched.tracked = merge.sha;
     return result;
   } catch (error) {
     if (error instanceof UnverifiedHead) return { ...result, code: 'head-unverified', unverified: error.paths, ...(result.suspended === undefined ? {} : {suspended: {...result.suspended, code: 'head-unverified', unverified: error.paths}}) };
     if (error instanceof LaneMoved) return { ...result, code: 'state-moved' };
+    // A failed batch cannot join a lane whose bases the sync does not know: the normal pull request keeps it.
+    if (error instanceof LaneBasesUnknown) return { ...result, code: 'suspended-bases-unknown' };
+    if (error instanceof LaneEpisodesUnverified) return { ...result, code: 'suspended-episode-unverified', suspended: { ...(result.suspended ?? { paths: [], checks: [] }), code: 'suspended-episode-unverified', episodes: error.paths } };
     if (error instanceof LaneConflict) return { ...result, code: 'conflict' };
+    if (error instanceof DescriptionTooLong) return { ...result, code: 'description-too-long' };
     if (error instanceof PullRequestError) return { ...result, code: 'github-failed', ...(error.status === undefined ? {} : { status: error.status }), ...(error.rateLimited ? { rateLimited: true as const } : {}) };
     throw error;
   }
@@ -609,6 +644,77 @@ async function mergedTree(git: Git, into: Oid, from: Oid): Promise<string | null
 }
 
 /**
+ * A README `overLeftOutProposed` guards: its path on the tracked branch, and the side whose file moves to the other's
+ * path when one side renamed its folder (`linear`: the sync branch's file to the tracked path, git renamed the folder;
+ * `git`: the tracked branch's file to the sync branch's path, Linear renamed the folder page). Null when the paths are
+ * the same, or both sides renamed it: then both paths merge as added on both sides and neither text is lost.
+ */
+interface Guarded {
+  tracked: string;
+  move: 'linear' | 'git' | null;
+}
+
+/**
+ * The READMEs capture took a folder page's Linear text into over git's left-out one (`overLeftOut`) that `head`
+ * proposes as captured (`linear`'s text, also as the hooks formatted it since: no person's resolution) in place of
+ * the tracked branch's, by their path on `head`, with their path on the tracked branch: where either side renamed the
+ * folder since their merge base, the path it renamed the README from or to.
+ */
+async function overLeftOutProposed(git: Git, ids: IdMap, head: Oid, linear: Oid, tracked: Oid): Promise<Map<string, Guarded>> {
+  const proposed = new Map<string, Guarded>();
+  let renames: Promise<{ git: Map<string, string>; linear: Map<string, string> }> | undefined;
+  const renamed = () => (renames ??= mergeBaseOf(git, head, tracked).then(async (base) => {
+    const [ofGit, ofLinear] = await Promise.all([renamesSince(git, base, tracked), renamesSince(git, base, head)]);
+    return { git: ofGit, linear: new Map([...ofLinear].map(([from, to]) => [to, from])) };
+  }));
+  const inTracked = async (path: string) => (await git.objectInfo(`${tracked}:${path}`))?.oid;
+  for (const [path, entry] of ids) {
+    if (entry.overLeftOut !== true || entry.suspended !== undefined) continue;
+    const [atHead, captured] = await Promise.all([head, linear].map(async (commit) => (await git.objectInfo(`${commit}:${path}`))?.oid));
+    if (atHead === undefined || captured === undefined || (atHead !== captured && !(await onlyHookFixes(git, linear, head, path)))) continue;
+    let guarded: Guarded | undefined = (await inTracked(path)) === undefined ? undefined : { tracked: path, move: null };
+    if (guarded === undefined) {
+      const { git: ofGit, linear: ofLinear } = await renamed();
+      const from = ofLinear.get(path);
+      const to = ofGit.get(path) ?? (from === undefined ? undefined : ofGit.get(from));
+      if (ofGit.has(path)) guarded = { tracked: to as string, move: 'linear' };
+      else if (from !== undefined && (await inTracked(from)) !== undefined) guarded = { tracked: from, move: 'git' };
+      else if (to !== undefined) guarded = { tracked: to, move: null };
+    }
+    const inGit = guarded === undefined ? undefined : await inTracked(guarded.tracked);
+    if (guarded !== undefined && inGit !== undefined && atHead !== inGit) proposed.set(path, guarded);
+  }
+  return proposed;
+}
+
+/**
+ * The files `side` renamed since `base`, from their path at `base` to their path on `side`: the renames one
+ * comparison of `base` with `side` finds (also a move made as an add and a later removal), and each commit's renames,
+ * chained, so a file edited in one commit and moved in another (a capture of a Linear edit, then of the page's
+ * rename) is found though its text at `base` and on `side` differ too much for that comparison to pair them.
+ */
+async function renamesSince(git: Git, base: Oid, side: Oid): Promise<Map<string, string>> {
+  const fields = (await git.text(['log', '--reverse', '--no-merges', '-M', '--diff-filter=R', '--name-status', '-z', '--format=', `${base}..${side}`])).split('\0');
+  /** By current path, the path at `base`. */
+  const origin = new Map<string, string>();
+  for (let index = 0; index + 2 < fields.length; index += 1) {
+    if (!/^R\d*$/.test(fields[index]?.trim() ?? '')) continue;
+    const [from, to] = [fields[index + 1] as string, fields[index + 2] as string];
+    const start = origin.get(from) ?? from;
+    origin.delete(from);
+    origin.set(to, start);
+    index += 2;
+  }
+  const renames = new Map([...origin].filter(([to, from]) => to !== from).map(([to, from]) => [from, to]));
+  const whole = (await git.text(['diff', '--name-status', '-z', '-M', '--diff-filter=R', base, side])).split('\0');
+  for (let index = 0; index + 2 < whole.length; index += 3) {
+    const [from, to] = [whole[index + 1] as string, whole[index + 2] as string];
+    if (!renames.has(from) && !origin.has(to)) renames.set(from, to);
+  }
+  return renames;
+}
+
+/**
  * Whether a head that git merges cleanly into the tracked branch still needs
  * the tracked branch merged into it first. GitHub's merge does not pair a
  * rename on one side with an edit of the old path on the other, so it
@@ -620,6 +726,9 @@ async function mergedTree(git: Git, into: Oid, from: Oid): Promise<string | null
 async function needsTrackedMerge(git: Git, tracked: Oid, head: Oid, noted: MergeRefusal | null): Promise<boolean> {
   if (await isAncestor(git, tracked, head)) return false;
   if (noted !== null && noted.head === head && CONFLICT_REFUSAL.test(noted.reason)) return true;
+  // More than one merge base (a criss-cross: the tracked branch merged an older head after the branch took in an
+  // older tracked commit) is a conflict for GitHub, though git merges it, and GitHub runs no pull request checks on it.
+  if ((await git.text(['merge-base', '--all', tracked, head])).split('\n').filter(Boolean).length > 1) return true;
   // `merge.renames` rather than `-X no-renames`, which merge-tree does not take in every supported Git release.
   const plain = await git.run(['-c', 'merge.renames=false', 'merge-tree', '--write-tree', '--no-messages', tracked, head], { okCodes: [0, 1] });
   return plain.code !== 0;
@@ -645,7 +754,13 @@ async function pushSyncBranch(context: RunContext, options: PullRequestOptions, 
   await checkPushScope(git, context.fetched.tracked, next, context.mapping.zones);
   const ids = options.state.ids;
   const updates: RefUpdate[] = [{ ref: branchRef(options.config.syncBranch), expected, next }];
-  const idsTip = ids === null ? null : await commitLaneIds(context, ids, await readIds(git, ids), 'Sync: record the sync branch head', options.identity, context.pushedKey.record(branchRef(options.config.syncBranch), next));
+  let idsTip: Oid | null = null;
+  if (ids !== null) {
+    const entries = await readIds(git, ids);
+    // A release the sync cannot vouch for is not written back with the record of this head.
+    await dropUnverifiedReleases(git, entries, context.pushedKey, context.fetched.tracked);
+    idsTip = await commitLaneIds(context, ids, entries, 'Sync: record the sync branch head', options.identity, context.pushedKey.record(branchRef(options.config.syncBranch), next));
+  }
   if (idsTip !== null) updates.push({ ref: stateRef(options.config, 'ids'), expected: ids, next: idsTip });
   const pushed = await pushAtomic(git, options.config, updates);
   if (pushed.ok && idsTip !== null) options.state.ids = idsTip;
@@ -690,17 +805,33 @@ function addResolution(into: Resolution, from: Resolution): void {
  * Linear returned. Null when a conflicting file is no mapped document,
  * which cannot hold markers.
  */
-type Merger = (linearSide: Oid, gitSide: Oid, parents: [Oid, Oid], message: string) => Promise<Advanced | null>;
+type Merger = (linearSide: Oid, gitSide: Oid, parents: [Oid, Oid], message: string, absentBase?: ReadonlyMap<string, Guarded>) => Promise<Advanced | null>;
 
 function markedMerger(git: Git, idsCommit: Oid | null, identity: CommitIdentity, frozen: ReadonlySet<string>): Merger {
   let lookup: Promise<{ ids: IdMap; knownId: (path: string) => Promise<string | undefined> }> | undefined;
   const idsOnce = () => (lookup ??= readIds(git, idsCommit).then((ids) => ({ ids, knownId: knownIdLookup(git, idsCommit, ids) })));
-  return async (linearSide, gitSide, parents, message) => {
+  return async (linearSide, gitSide, parents, message, absentBase = new Map()) => {
     if (frozen.size > 0) linearSide = await treeCommit(git, await takePaths(git, linearSide, gitSide, frozen), linearSide);
-    const clean = await mergedTree(git, linearSide, gitSide);
+    // A README of `absentBase` whose folder one side renamed meets the other side's at one path: the other side's file
+    // moves there too, unless that side holds something there already (a person's file, a folder, a file in place of
+    // a folder above it). Then it stays where it is: both paths merge as added on both sides, so what is there meets
+    // the moved README as a conflict, and the other text keeps its path for a person to place. Nothing is replaced.
+    const relocated = async (side: Oid, moves: Array<[string, string]>): Promise<Oid> => {
+      if (moves.length === 0) return side;
+      const entries = new Map((await listTree(git, side)).map((entry) => [entry.path, entry]));
+      const occupied = (to: string) => entries.has(to) || [...entries.keys()].some((path) => path.startsWith(`${to}/`))
+        || to.split('/').slice(0, -1).some((_, index, parts) => entries.has(parts.slice(0, index + 1).join('/')));
+      const placed = new Map(moves.filter(([, to]) => !occupied(to)).flatMap(([from, to]) => [[from, null], [to, entries.get(from) ?? null]] as const));
+      return placed.size === 0 ? side : treeCommit(git, await placeEntries(git, side, placed), side);
+    };
+    const guarded = [...absentBase];
+    linearSide = await relocated(linearSide, guarded.flatMap(([path, { tracked, move }]) => (move === 'linear' ? [[path, tracked] as [string, string]] : [])));
+    gitSide = await relocated(gitSide, guarded.flatMap(([path, { tracked, move }]) => (move === 'git' ? [[tracked, path] as [string, string]] : [])));
+    const absent = new Set(guarded.flatMap(([path, { tracked }]) => [path, tracked]));
+    const clean = absent.size > 0 ? null : await mergedTree(git, linearSide, gitSide);
     if (clean !== null) return { head: await commitMerge(git, clean, parents, message, identity), marked: [], decided: [] };
     const { ids, knownId } = await idsOnce();
-    const { resolved } = await mergeWithMarkers(git, linearSide, gitSide, ids, knownId);
+    const { resolved } = await mergeWithMarkers(git, linearSide, gitSide, ids, knownId, undefined, false, absent);
     if (resolved.unresolved.length > 0) return null;
     return { head: await commitMerge(git, resolved.tree, parents, message, identity), marked: resolved.marked, decided: resolved.decided.map((entry) => entry.path) };
   };
@@ -727,32 +858,30 @@ function commitMerge(git: Git, tree: string, parents: [Oid, Oid], message: strin
 }
 
 /** Names, counts and GitHub's reason for a refused merge, and the notes on its head; never document content. */
-function pullRequestBody(paths: readonly string[], refusal: MergeRefusal | null, notes: { head: Oid; since: Date; held: RedMainHold | null; checks: readonly ExpectedCheck[]; unverified?: readonly string[]; rewriteNotes?: readonly string[]; recordMove?: boolean }): string {
-  const lines = [
+export function pullRequestBody(paths: readonly string[], refusal: MergeRefusal | null, notes: { head: Oid; since: Date; held: RedMainHold | null; checks: readonly ExpectedCheck[]; unverified?: readonly string[]; rewriteNotes?: readonly string[]; recordMove?: boolean }): string {
+  const intro = [
     'Changes made in Linear, on their way to this branch.',
     '',
     'The sync merges this pull request with a merge commit once every check on its head has finished and passed, and adds later Linear changes while checks run. A head with passing checks gets a merge attempt before fresh captures join the next batch.',
     '',
     `Files changed: ${paths.length}.`,
   ];
-  // A file name holds no line break here: one could forge the hidden notes a later run reads back.
-  if (paths.length > 0) lines.push('', ...paths.slice(0, LISTED_PATHS).map((path) => `- ${oneLine(path)}`));
-  else if (notes.recordMove === true) lines.push('', 'It records that the sync took in a folder moved to another Linear place, so later syncs read only the new place.');
-  if (paths.length > LISTED_PATHS) lines.push(`- and ${paths.length - LISTED_PATHS} more`);
-  if (notes.rewriteNotes?.length) lines.push('', 'Images converted to links or removed:', ...notes.rewriteNotes);
+  if (paths.length === 0 && notes.recordMove === true) intro.push('', 'It records that the sync took in a folder moved to another Linear place, so later syncs read only the new place.');
+  const tail: string[] = [];
   if (refusal !== null) {
-    lines.push(
+    tail.push(
       '',
       `GitHub refused to merge head \`${refusal.head.slice(0, 12)}\` (${refusalText(refusal)}). If it refuses this head again for the same reason, the sync reports a setup error.`,
       `<!-- merge refused: head=${refusal.head} base=${refusal.base} status=${refusal.status} reason=${encodeURIComponent(refusal.reason)} -->`,
     );
   }
-  if (notes.unverified !== undefined && notes.unverified.length > 0) lines.push('', unverifiedNote(notes.unverified));
+  if (notes.unverified !== undefined && notes.unverified.length > 0) tail.push('', unverifiedNote(notes.unverified));
   if (notes.held !== null) {
-    lines.push('', `Waiting: ${codeNames(notes.held.checks)} also failed on the tracked branch's tip, so this change is not to blame. The sync merges the tracked branch in once it passes there.`, redMainNote(notes.held));
+    tail.push('', `Waiting: ${codeNames(notes.held.checks)} also failed on the tracked branch's tip, so this change is not to blame. The sync merges the tracked branch in once it passes there.`, redMainNote(notes.held));
   }
-  lines.push('', headNote(notes.head, notes.since, notes.checks));
-  return `${lines.join('\n')}\n`;
+  tail.push('', headNote(notes.head, notes.since, notes.checks));
+  // The file list and the image notes fit GitHub's limit around the hidden notes the sync reads back.
+  return fittedDescription(`${intro.join('\n')}${paths.length > 0 ? '\n\n' : ''}`, paths, notes.rewriteNotes ?? [], `${tail.join('\n')}\n`);
 }
 
 /** The hidden note a refused merge leaves; the reason is URI-encoded, so it cannot end the comment. */
@@ -773,7 +902,7 @@ function readRefusal(body: string): MergeRefusal | null {
 
 /** The branch that took a misplaced merge, as code, and its merge commit; someone else named the branch. */
 function misplacedText(misplaced: MisplacedMerge): string {
-  const branch = misplaced.branch === null ? 'a branch GitHub did not name' : `\`${oneLine(misplaced.branch).replaceAll('`', '?')}\``;
+  const branch = misplaced.branch === null ? 'a branch GitHub did not name' : codePath(misplaced.branch);
   return `${branch} at \`${misplaced.commit.slice(0, 12)}\``;
 }
 
@@ -789,7 +918,7 @@ const MISPLACED_ADVICE = "A merge cannot be taken back by the sync. Check what r
  * reason is quoted as code, so Markdown, HTML and mentions in it do not render.
  */
 function refusalText(refusal: { status?: number | undefined; reason?: string | undefined }): string {
-  const reason = refusal.reason?.replace(/[`\r\n]/g, ' ');
+  const reason = refusal.reason?.replace(/[`\r\n\u2028\u2029]/g, ' ');
   return `HTTP ${refusal.status ?? 0}${reason ? `: \`${reason}\`` : ''}`;
 }
 
@@ -797,9 +926,10 @@ function refusalText(refusal: { status?: number | undefined; reason?: string | u
 function holdFailureText(code: string, failure: HoldWriteFailure | undefined): string {
   if (failure === undefined) return `\`${code}\``;
   // Linear's code and the path go in code spans; a backtick in them cannot close one.
-  const span = (text: string) => `\`${text.replace(/[`\r\n]/g, "'")}\``;
+  const span = (text: string) => `\`${text.replace(/[`\r\n\u2028\u2029]/g, "'")}\``;
   const where = failure.path === undefined ? '' : ` on ${span(failure.path)}`;
-  const said = failure.message === undefined ? '' : `: ${plainLine(failure.message, LINEAR_MESSAGE_LENGTH)}`;
+  // Linear's message can repeat a title: as code, a mention, an issue reference or a link in it stays text.
+  const said = failure.message === undefined ? '' : `: ${span(singleLine(failure.message, LINEAR_MESSAGE_LENGTH))}`;
   return `${span(code)}, ${span(failure.operation)}${where}, ${span(failure.error)}${said}`;
 }
 
@@ -809,15 +939,18 @@ export function renderPullRequest(result: PullRequestResult): string[] {
   if (result.suspended !== undefined) {
     const hold = result.suspended;
     const link = hold.pullRequest === undefined ? '' : ` [#${hold.pullRequest.number}](${hold.pullRequest.url})`;
-    lines.push(hold.released ? 'Released the suspended batch.' : `Suspended changes${link}: ${hold.paths.map((path) => `\`${path}\``).join(', ')}.`, '');
+    lines.push(hold.released ? 'Released the suspended batch.' : `Suspended changes${link}: ${hold.paths.map(codePath).join(', ')}.`, '');
     if (hold.code === 'head-unverified') lines.push(`The suspended pull request also changes files that are not synchronized documents or their assets: ${unverifiedList(hold.unverified ?? [])}. The sync does not merge it; a person reviews and merges it, or removes those changes from its branch.`, '');
     if (hold.code === 'merge-refused' || hold.code === 'merge-blocked') lines.push(`GitHub refused the suspended merge (${refusalText(hold)}).`, '');
     if (hold.code === 'merge-misplaced') lines.push(`Setup error: ${misplacedSummary('the suspended pull request', link, hold.misplaced)} Its documents stay suspended.`, MISPLACED_ADVICE, '');
     if (hold.code === 'checks-missing') lines.push(`Setup error: the suspended pull request has waited past the check deadline for checks that never started on its head (${missingText(hold.missing ?? [])}).`, CHECKS_MISSING_ADVICE, '');
     if (hold.code === 'suspended-asset-discovery') lines.push(`The batch stays suspended (${hold.code}). ${hold.reason ?? ''}`, '');
+    if (hold.code === 'suspended-bases-unknown') lines.push(`Setup error: ${BASES_UNKNOWN_ADVICE}`, '');
+    if (hold.code === 'description-too-long') lines.push(`Setup error: the suspended pull request's description cannot name every check its head must pass. ${DESCRIPTION_TOO_LONG_ADVICE}`, '');
+    if (hold.code === 'suspended-episode-unverified') lines.push(`Setup error: ${unverifiedList(hold.episodes ?? [])}. ${EPISODE_UNVERIFIED_ADVICE}`, '');
     if (hold.normalClosePending === true) lines.push('The normal pull request is waiting for GitHub to show its empty head before closing; a later run retries. New normal batches and suspended release wait for that close.', '');
     if (hold.code === 'github-failed' && hold.normalClosePending !== true) lines.push('A GitHub request for the suspended lane failed; the normal lane still runs.', '');
-    if (hold.conflicts !== undefined) lines.push(`Suspended files waiting for a manual merge: ${hold.conflicts.map((path) => `\`${path}\``).join(', ')}.`, '');
+    if (hold.conflicts !== undefined) lines.push(`Suspended files waiting for a manual merge: ${hold.conflicts.map(codePath).join(', ')}.`, '');
     if (hold.checks.length > 0) lines.push(`Failed checks: ${codeNames(hold.checks)}.`, '');
     if (hold.timedOut !== undefined && hold.timedOut.length > 0) lines.push(`Checks that did not finish in time: ${codeNames(hold.timedOut)}.`, '');
     if (hold.redMain !== undefined) lines.push(`The suspended documents' comments in Linear stay as they are: ${checkRuns(hold.redMain)} also failed on the tracked branch's tip.`, '');
@@ -828,9 +961,10 @@ export function renderPullRequest(result: PullRequestResult): string[] {
     const counts = [[marks.set.length, 'marked'], [marks.updated.length, 'comments updated'], [marks.cleared.length, 'cleared']].filter(([count]) => (count as number) > 0).map(([count, what]) => `${count} ${what}`);
     if (counts.length > 0) lines.push(`Suspended documents in Linear: ${counts.join(', ')}.`, '');
     if (marks.deferred > 0) lines.push(`${marks.deferred} more suspended documents get their mark or comment in a later run (at most ${HOLD_MARK_LIMIT} per run).`, '');
-    if (marks.removed.length > 0) lines.push(`Suspended documents in Linear's trash, archived or outside the configured places, without a mark: ${marks.removed.map((path) => `\`${path}\``).join(', ')}.`, '');
-    if (marks.unresolved !== undefined) lines.push(`Linear refused to resolve the suspension comment of released documents: ${marks.unresolved.map(({ path, error }) => `\`${path}\` (${error})`).join(', ')}. The comment stays as it is, and no later run tries again.`, '');
-    if (marks.unreadAnnotations !== undefined) lines.push(`GitHub did not give the annotations of ${marks.unreadAnnotations.map((name) => `\`${name}\``).join(', ')}; the comments name those checks without them.`, '');
+    if (marks.changed !== undefined) lines.push(`Suspended documents changed in Linear during this run, whose mark or comment waits for the next run: ${marks.changed.map(codePath).join(', ')}.`, '');
+    if (marks.removed.length > 0) lines.push(`Suspended documents in Linear's trash, archived or outside the configured places, without a mark: ${marks.removed.map(codePath).join(', ')}.`, '');
+    if (marks.unresolved !== undefined) lines.push(`Linear refused to resolve the suspension comment of released documents: ${marks.unresolved.map(({ path, error }) => `${codePath(path)} (${codeNames([error])})`).join(', ')}. The comment stays as it is, and no later run tries again.`, '');
+    if (marks.unreadAnnotations !== undefined) lines.push(`GitHub did not give the annotations of ${codeNames(marks.unreadAnnotations)}; the comments name those checks without them.`, '');
     if (marks.code !== undefined) lines.push(`The suspended marks did not finish (${holdFailureText(marks.code, marks.failure)}); a later run goes on.`, '');
   }
   const pr = result.pullRequest;
@@ -849,6 +983,12 @@ export function renderPullRequest(result: PullRequestResult): string[] {
   switch (code) {
     case 'suspended-asset-discovery':
       break; // The suspended section describes the hold.
+    case 'suspended-bases-unknown':
+      if (result.suspended?.code !== 'suspended-bases-unknown') lines.push(`Setup error: ${BASES_UNKNOWN_ADVICE}`);
+      break;
+    case 'suspended-episode-unverified':
+      if (result.suspended?.code !== 'suspended-episode-unverified') lines.push(`Setup error: ${EPISODE_UNVERIFIED_ADVICE}`);
+      break;
     case 'conflict':
       lines.push("Linear's latest changes and the tracked branch, or the sync pull request's branch, change the same lines. The sync branch is left as it is this run. When the conflicting files are documents, the sync merges them with conflict markers: this run into Linear's state, a later run into the sync branch. A conflicting file that is not a document waits: merge the tracked branch and Linear's state ref into the sync branch and resolve it there; the sync keeps those commits.");
       break;
@@ -870,6 +1010,9 @@ export function renderPullRequest(result: PullRequestResult): string[] {
         CHECKS_MISSING_ADVICE,
       );
       break;
+    case 'description-too-long':
+      if (result.suspended?.code !== 'description-too-long') lines.push(`Setup error: the description of the sync pull request, or of the suspended one a failed batch would join, cannot name every check its head must pass. ${DESCRIPTION_TOO_LONG_ADVICE}`);
+      break;
     case 'initial-pull-request-pending':
       lines.push('The sync branch holds an initial sync from Linear that a person has not merged yet. The sync adds nothing to it and writes nothing to Linear until it is merged.');
       break;
@@ -889,7 +1032,7 @@ export function renderPullRequest(result: PullRequestResult): string[] {
       );
       break;
     case 'push-rejected':
-      lines.push(`Setup error: GitHub refused the push to the sync branch (\`${(result.reason ?? '').replace(/[`\r\n]/g, ' ')}\`). Nothing reaches the sync pull request until a person lets the sync's GitHub App push to that branch, for example on the bypass list of the rule that refuses it.`);
+      lines.push(`Setup error: GitHub refused the push to the sync branch (\`${(result.reason ?? '').replace(/[`\r\n\u2028\u2029]/g, ' ')}\`). Nothing reaches the sync pull request until a person lets the sync's GitHub App push to that branch, for example on the bypass list of the rule that refuses it.`);
       break;
     default:
       if (explained) break;
@@ -903,13 +1046,13 @@ export function renderPullRequest(result: PullRequestResult): string[] {
   if (result.marked.length > 0) {
     lines.push(
       '',
-      `Pending edits on the sync branch and later edits change the same lines in ${result.marked.length === 1 ? '1 document' : `${result.marked.length} documents`}: ${names(result.marked)}. Both versions are kept between conflict markers; edit the text on either side to resolve it.`,
+      `Pending edits on the sync branch and later edits change the same lines in ${result.marked.length === 1 ? '1 document' : `${result.marked.length} documents`}: ${result.marked.map(codePath).join(', ')}. Both versions are kept between conflict markers; edit the text on either side to resolve it.`,
     );
   }
   if (result.decided.length > 0) {
     lines.push(
       '',
-      `Pending deletes or renames on the sync branch met later edits or renames in ${result.decided.length === 1 ? '1 document' : `${result.decided.length} documents`}: ${names(result.decided)}. The sync decided them by its structural conflict rules, as for any other conflict: an edited document is kept.`,
+      `Pending deletes or renames on the sync branch met later edits or renames in ${result.decided.length === 1 ? '1 document' : `${result.decided.length} documents`}: ${result.decided.map(codePath).join(', ')}. The sync decided them by its structural conflict rules, as for any other conflict: an edited document is kept.`,
     );
   }
   lines.push('');

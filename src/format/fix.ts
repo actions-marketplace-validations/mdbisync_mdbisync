@@ -46,6 +46,10 @@ interface WriterOptions extends FixOptions {
   breakLines?: ReadonlySet<number>;
   /** The checks of space edits, shared by the writers of one body and the bodies they fix inside it. */
   spaceChecks: SpaceChecks;
+  /** The remaining reference-definition text that nested-list fixes may read in this body. */
+  nestedListWork: { remaining: number };
+  /** Fixed nested-item text that can be reused when a writer retries the same tree. */
+  nestedListTexts: WeakMap<Paragraph, string>;
 }
 
 /**
@@ -74,6 +78,12 @@ interface SpaceChecks {
  */
 const SPACE_CHECK_EXTRA_WORK = 1_000_000;
 const SPACE_CHECK_ROUNDS = 8;
+
+// A nested-list fix can read the same definitions during several formatter
+// passes. Count the appended text over the whole body, with extra room for
+// shorter documents that reuse a few definitions across many items.
+const NESTED_LIST_DEFINITION_ROUNDS = 8;
+const NESTED_LIST_DEFINITION_EXTRA_WORK = 1_000_000;
 
 /**
  * Returns the text in Linear's form, or the text itself when lint finds a
@@ -106,9 +116,13 @@ export function linearForm(text: string, options: FixOptions = {}): string | und
   const broken = backslashBreaksAsLinear(lf);
   if (broken === undefined) return undefined;
   const { body: unbroken, lines: breakLines } = broken;
-  // A body fixed inside another (a nested list's text) shares its checks.
-  const spaceChecks = (options as Partial<WriterOptions>).spaceChecks ?? { work: -SPACE_CHECK_ROUNDS * unbroken.length, blocks: new Map() };
-  const fixed = fixBody(unbroken, { ...options, breakLines, spaceChecks });
+  // A body fixed inside another (a nested list's text) shares its budgets.
+  const parent = options as Partial<WriterOptions>;
+  const spaceChecks = parent.spaceChecks ?? { work: -SPACE_CHECK_ROUNDS * unbroken.length, blocks: new Map() };
+  const nestedListWork = parent.nestedListWork ?? {
+    remaining: NESTED_LIST_DEFINITION_ROUNDS * unbroken.length + NESTED_LIST_DEFINITION_EXTRA_WORK,
+  };
+  const fixed = fixBody(unbroken, { ...options, breakLines, spaceChecks, nestedListWork, nestedListTexts: new WeakMap() });
   if (fixed === undefined) return undefined;
   // The writer can still lose a line ending of a former break (text split
   // off at an image is trimmed, a lazy line given its prefix can open a
@@ -718,10 +732,12 @@ const CELL_BREAK = /^<br[ \t]*\/?>$/i;
 
 class Writer {
   private readonly definitions = new Map<string, Definition>();
+  /** The appended definitions, or null if a definition spans several lines. */
+  private nestedListDefinitions: string | null | undefined;
   private readonly containers: Container[] = [];
   private readonly source: string;
   private readonly tree: Root;
-  private readonly options: FixOptions;
+  private readonly options: WriterOptions;
   /** Where the lines that follow a former backslash break start. */
   private readonly breakLineStarts = new Set<number>();
   private readonly rewriteEscapes: boolean;
@@ -881,8 +897,7 @@ class Writer {
         const info = [node.lang, node.meta].filter(Boolean).join(' ');
         // A backtick fence cannot carry a backtick in its info string; keep tildes then.
         const mark = info.includes('`') ? '~' : '`';
-        const longest = Math.max(0, ...[...value.matchAll(mark === '`' ? /`+/g : /~+/g)].map((m) => m[0].length));
-        const fence = mark.repeat(Math.max(3, longest + 1));
+        const fence = mark.repeat(Math.max(3, longestRun(value, mark) + 1));
         return [`${fence}${info}\n${value}${value === '' ? '' : '\n'}${fence}`];
       }
       case 'html':
@@ -1008,9 +1023,19 @@ class Writer {
     let references = false;
     visit(node, (child) => { if (child.type === 'linkReference' || child.type === 'imageReference') references = true; });
     if (!references) return withoutTrailingNewlines(fixText(raw, this.options));
-    const definitions = [...this.definitions.values()].map((definition) => this.source.slice(start(definition), end(definition)));
-    if (definitions.some((definition) => definition.includes('\n'))) return this.inline(node.children, 'continuation');
-    return withoutTrailingNewlines(fixText(`${raw}\n\n${definitions.join('\n')}`, this.options));
+    const cached = this.options.nestedListTexts.get(node);
+    if (cached !== undefined) return cached;
+    if (this.nestedListDefinitions === undefined) {
+      const definitions = [...this.definitions.values()].map((definition) => this.source.slice(start(definition), end(definition)));
+      this.nestedListDefinitions = definitions.some((definition) => definition.includes('\n')) ? null : definitions.join('\n');
+    }
+    const definitions = this.nestedListDefinitions;
+    if (definitions === null) return this.inline(node.children, 'continuation');
+    this.options.nestedListWork.remaining -= definitions.length;
+    if (this.options.nestedListWork.remaining < 0) throw new MarkdownLimitError('nested-list-definitions');
+    const fixed = withoutTrailingNewlines(fixText(`${raw}\n\n${definitions}`, this.options));
+    this.options.nestedListTexts.set(node, fixed);
+    return fixed;
   }
 
   private listItem(item: ListItem, marker: string, interruptsParagraph: boolean): string {
@@ -1305,7 +1330,7 @@ class Writer {
       const marker = paragraph === undefined || inside(code, at) || inside(paragraph.html, at) ? undefined : this.bareMarkerLine(from, at + 1, to, paragraph.ownTexts);
       if (marker !== undefined) {
         // Its edits take the paragraph's remaining lines too.
-        edits.push(...marker);
+        for (const edit of marker) edits.push(edit);
         break;
       }
       const escapedMarker = paragraph === undefined || inside(code, at) ? undefined : this.escapedMarkerLine(at + 1, paragraph.texts);
@@ -1483,7 +1508,8 @@ class Writer {
     if (lineEnd < to) {
       const numbered = this.numberedLines(item, marker, bare[1]!, lineEnd, to, texts);
       if (numbered === undefined) return undefined;
-      edits.push(...numbered);
+      // One edit or two per line: copied one by one, not as call arguments.
+      for (const edit of numbered) edits.push(edit);
     }
     // An ordered list on the next line inside the item would continue
     // Linear's empty item and be renumbered.
@@ -2697,8 +2723,15 @@ export function relativeFileBlocksAsLinks(body: string): string {
     const [paragraph] = node.children;
     if (paragraph?.type !== 'paragraph' || attachmentLink(paragraph) === undefined) return;
     // A file block: the marker alone on its line, and the link on the next.
-    const gap = /[ \t]*\r?\n[ \t>]*$/.exec(body.slice(start(node), start(paragraph)));
-    if (gap !== null) joins.push({ from: start(paragraph) - gap[0].length, to: start(paragraph) });
+    const itemStart = start(node);
+    const paragraphStart = start(paragraph);
+    let from = paragraphStart;
+    while (from > itemStart && (body[from - 1] === ' ' || body[from - 1] === '\t' || body[from - 1] === '>')) from--;
+    if (from === itemStart || body[from - 1] !== '\n') return;
+    from--;
+    if (from > itemStart && body[from - 1] === '\r') from--;
+    while (from > itemStart && (body[from - 1] === ' ' || body[from - 1] === '\t')) from--;
+    joins.push({ from, to: paragraphStart });
   });
   // One pass over the joins, in text order: cutting each out of the whole
   // result would copy the text once per file block.
@@ -2827,6 +2860,17 @@ function hasStrayTick(source: string, from: number, to: number, covered: Readonl
 /** Where the line holding `at` starts. */
 function lineStartOf(source: string, at: number): number {
   return source.lastIndexOf('\n', at - 1) + 1;
+}
+
+/** The longest run of `char` in `text`, counted in one pass: a code block can hold more runs than a call takes arguments. */
+function longestRun(text: string, char: string): number {
+  let longest = 0;
+  let run = 0;
+  for (let at = 0; at < text.length; at++) {
+    run = text[at] === char ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  return longest;
 }
 
 /**

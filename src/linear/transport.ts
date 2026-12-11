@@ -6,12 +6,21 @@
 // - otherwise stop: this request and every later one throws LinearStoppedError.
 // After each response the remaining-budget headers are checked against the
 // budget floor; below it the client stops before the next request.
+//
+// Authentication (Linear answers 401 without data, as for a revoked token,
+// with code AUTHENTICATION_ERROR): with `renewToken`, the request is sent once more
+// with a fresh token, as another run of the same Linear app may have revoked
+// the shared one. Linear refuses such a request before running it, so a
+// write is repeated safely.
 
 import {
   LinearGraphQLError,
   LinearHttpError,
   LinearNetworkError,
   LinearResponseLimitError,
+  LinearError,
+  isTransientLinearError,
+  linearErrorCode,
   LinearStoppedError,
   type GraphQLErrorShape,
   type StopReason,
@@ -29,6 +38,7 @@ import { authMetadata, emitLog, requestTiming, type AuthContext } from './diagno
 import { RequestStats } from './stats.ts';
 import { type LinearReads, graphqlReadKey } from './reads.ts';
 import { message } from '../messages.ts';
+import { trimTrailingSlashes } from '../strings.ts';
 import { isUploadUrl } from './upload-url.ts';
 
 export const DEFAULT_BASE_URL = 'https://api.linear.app';
@@ -64,7 +74,7 @@ export type OperationKind = 'query' | 'mutation';
 export interface RequestInfo {
   operation: string;
   kind: OperationKind;
-  /** 1 for the first try, 2 for the single retry after a short Retry-After. */
+  /** 1 for the first try; each retry (after a short Retry-After, with a renewed token) counts one more. */
   attempt: number;
 }
 
@@ -108,6 +118,8 @@ export interface LinearHooks {
 export interface TransportOptions {
   /** OAuth access token, or how to get it when the first request needs one (a run whose reads are all kept needs none). */
   token: string | (() => Promise<string>);
+  /** A fresh token after Linear refused `rejected` (see `TokenRenewal`); without it a refusal is final. */
+  renewToken?: (rejected: string) => Promise<string>;
   /** Answers kept from an earlier step of the job, or where to keep this one's (see reads.ts). */
   reads?: LinearReads;
   /** Safe mint metadata for correlating this token's requests, never credentials. */
@@ -132,6 +144,7 @@ export class GraphQLTransport {
   readonly fetch: typeof fetch;
   readonly reads?: LinearReads;
   #token: string | (() => Promise<string>);
+  #renewToken: ((rejected: string) => Promise<string>) | undefined;
   #auth: AuthContext | undefined;
   #floor: BudgetFloor;
   #maxRetryAfterSeconds: number;
@@ -145,9 +158,10 @@ export class GraphQLTransport {
 
   constructor(options: TransportOptions) {
     this.#token = options.token;
+    this.#renewToken = options.renewToken;
     if (options.reads !== undefined) this.reads = options.reads;
     this.#auth = authMetadata(options.auth);
-    this.baseUrl = trimSlash(options.baseUrl ?? DEFAULT_BASE_URL);
+    this.baseUrl = trimTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
     this.#floor = { ...DEFAULT_BUDGET_FLOOR, ...options.budgetFloor };
     this.#limits = { responseBytes: MAX_RESPONSE_BYTES, bodyBytes: DOCUMENT_BODY_BUDGET_BYTES, ...options.limits };
     this.#maxRetryAfterSeconds = options.maxRetryAfterSeconds ?? 10;
@@ -163,7 +177,28 @@ export class GraphQLTransport {
     if (!isUploadUrl(url)) {
       throw new Error(message('linear.upload-not-allowed'));
     }
-    return this.fetch(url, { ...init, method: 'GET', redirect: 'manual', headers: { authorization: `Bearer ${await this.#accessToken()}` } });
+    const get = (token: string) => this.fetch(url, { ...init, method: 'GET', redirect: 'manual', headers: { authorization: `Bearer ${token}` } });
+    const token = await this.#accessToken();
+    const response = await get(token);
+    // The upload host refuses a revoked token as it refuses a file: only a new token tells them apart.
+    // So each refused file costs one token request: refused files are rare, and a token revoked after an
+    // earlier refusal must still be told apart from the next refusal.
+    if (response.status !== 401) return response;
+    // A renewal that fails leaves the upload refused, as before: the capture decides what that means.
+    const fresh = await this.#renewed(token).catch(() => undefined);
+    if (fresh === undefined) return response;
+    await response.body?.cancel().catch(() => {});
+    return get(fresh);
+  }
+
+  /** A token to retry with after Linear refused `rejected`, or undefined when there is none (`rejected` is still the run's token). */
+  async #renewed(rejected: string): Promise<string | undefined> {
+    if (this.#renewToken === undefined) return undefined;
+    const fresh = await this.#renewToken(rejected);
+    if (fresh === rejected) return undefined;
+    // Later requests start from the fresh token.
+    this.#token = fresh;
+    return fresh;
   }
 
   #accessToken(): Promise<string> {
@@ -210,6 +245,46 @@ export class GraphQLTransport {
     return answer.data as T;
   }
 
+  /** Give optional reads at most this many extra bytes and leave half the budget for required reads. */
+  optionalBodyLimit(bytes: number, share = 1): number {
+    const remaining = Math.max(0, Math.floor(this.#limits.bodyBytes / 2) - this.#bodyBytesRead);
+    return this.#bodyBytesRead + Math.floor(Math.min(bytes, remaining) * share);
+  }
+
+  /** Optional migration data can be omitted and replayed as omitted by the apply step. */
+  async queryOptionalBodies<T>(operation: string, query: string, variables: Record<string, unknown>, limit: number, empty: T, allowLiveWithoutStage: boolean): Promise<T | undefined> {
+    const requestBody = JSON.stringify({ query, variables, operationName: operation });
+    const key = graphqlReadKey(`optional bodies\n${requestBody}`);
+    const kept = this.reads?.take(key);
+    if (kept !== undefined) {
+      if (kept.type === 'application/x-mdbisync-page-split') return undefined;
+      if (kept.body.length === 0 || kept.body.length > this.#limits.responseBytes || this.#bodyBytesRead + kept.body.length > limit) return empty;
+      this.#chargeBodies(operation, kept.body.length);
+      return keptData<T>(operation, kept.status, kept.body);
+    }
+    // A missing staged answer cannot authorize a live reread in the apply step.
+    if (this.reads?.mode === 'replay' && !allowLiveWithoutStage) return empty;
+    if (!this.#stopped && this.#bodyBytesRead < limit) {
+      try {
+        const answer = await this.#network(operation, 'query', requestBody, false, Math.min(this.#limits.responseBytes, limit - this.#bodyBytesRead));
+        const body = Buffer.from(answer.text, 'utf8');
+        if (this.#bodyBytesRead + body.length <= limit) {
+          this.#chargeBodies(operation, body.length);
+          this.reads?.keep(key, {status: answer.status, type: 'application/json', body});
+          return answer.data as T;
+        }
+      } catch (error) {
+        if (error instanceof LinearResponseLimitError) {
+          this.reads?.keep(key, {status: 200, type: 'application/x-mdbisync-page-split', body: Buffer.alloc(0)});
+          return undefined;
+        }
+        if (!(error instanceof LinearStoppedError) && !(error instanceof LinearError && isTransientLinearError(error))) throw error;
+      }
+    }
+    this.reads?.keep(key, {status: 200, type: 'application/json', body: Buffer.alloc(0)});
+    return empty;
+  }
+
   /** A read that must reflect the token as it is now: never answered from the read store, never kept in it. */
   async queryLive<T>(operation: string, query: string, variables: Record<string, unknown> = {}): Promise<T> {
     if (this.#stopped) throw this.#refuse(operation, 'query', this.#stopped);
@@ -223,7 +298,9 @@ export class GraphQLTransport {
   }
 
   /** Network execution shared by reads and writes; has no read-store access. */
-  async #network(operation: string, kind: OperationKind, requestBody: string, bodies = false): Promise<{data: unknown; text: string; status: number}> {
+  async #network(operation: string, kind: OperationKind, requestBody: string, bodies = false, responseLimit = this.#limits.responseBytes): Promise<{data: unknown; text: string; status: number}> {
+    let waited = false;
+    let renewed = false;
     for (let attempt = 1; ; attempt += 1) {
       if (this.#stopped) throw this.#refuse(operation, kind, this.#stopped);
       const info: RequestInfo = { operation, kind, attempt };
@@ -267,7 +344,7 @@ export class GraphQLTransport {
       let over = false;
       let bytes = 0;
       try {
-        const read = await readText(response, this.#limits.responseBytes);
+        const read = await readText(response, responseLimit);
         if (read === undefined) over = true;
         else {
           text = read.text;
@@ -279,7 +356,7 @@ export class GraphQLTransport {
         bodyError = error;
       }
 
-      const errorCodes = body?.errors?.map((error) => String(error.extensions?.code ?? 'unknown'));
+      const errorCodes = body?.errors?.map((error) => linearErrorCode(error.extensions?.code) ?? 'unknown');
       const entry: LogEntry = {
         ...info,
         ...authMetadata(this.#auth),
@@ -294,7 +371,8 @@ export class GraphQLTransport {
         const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
         const shortWait = retryAfterSeconds !== undefined && retryAfterSeconds <= this.#maxRetryAfterSeconds;
         // No retry when the same answer also says the budget is below the floor.
-        if (attempt === 1 && shortWait && !findLowBudget(operation, rateLimit, this.#floor)) {
+        if (!waited && shortWait && !findLowBudget(operation, rateLimit, this.#floor)) {
+          waited = true;
           this.#log({ ...entry, retryAfterSeconds });
           await this.#sleep(retryAfterSeconds * 1000);
           continue;
@@ -308,8 +386,14 @@ export class GraphQLTransport {
       if (low) this.#stopped = low;
       this.#log(low ? { ...entry, stop: low } : entry);
 
+      // Not after a stop: the request would be refused anyway.
+      if (!renewed && !this.#stopped && isAuthenticationRefusal(response.status, body)) {
+        renewed = true;
+        if ((await this.#renewed(token)) !== undefined) continue;
+      }
+
       if (over) {
-        const error = new LinearResponseLimitError(operation, 'linear-response-too-large', this.#limits.responseBytes);
+        const error = new LinearResponseLimitError(operation, 'linear-response-too-large', responseLimit);
         // A write's answer that was not read leaves its outcome unknown, like a cut connection.
         throw kind === 'mutation' ? new LinearNetworkError(operation, error) : error;
       }
@@ -382,13 +466,14 @@ async function readText(response: Response, limit: number): Promise<{ text: stri
   return { text: new TextDecoder().decode(Buffer.concat(chunks, bytes)), bytes };
 }
 
+/** A 401 without data: Linear refused the token before running anything, so the request can be sent again. */
+function isAuthenticationRefusal(status: number, body: { data?: unknown } | undefined): boolean {
+  return status === 401 && (body?.data === undefined || body.data === null);
+}
+
 function isRateLimited(status: number, errors: GraphQLErrorShape[] | undefined): boolean {
   return status === 429 || (errors ?? []).some((error) => error.extensions?.code === 'RATELIMITED');
 }
 
 /** The global fetch, called unbound. */
 export const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
-
-export function trimSlash(url: string): string {
-  return url.replace(/\/+$/, '');
-}

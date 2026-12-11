@@ -70,6 +70,30 @@ export function linearCredentialFailure(detail: string): CheckResult {
   return failed('linear-credentials', 'linear-credential-failed', detail);
 }
 
+// Linear can hide fields from introspection while still accepting them.
+// GraphQL validates the entire document, then runs only the named SetupTargets
+// query. Its skipped selection and the unselected mutation have no side effects.
+const TEAM_DOCUMENT_INPUTS = `
+  documentCreate(input: { title: "Planning notes", teamId: "00000000-0000-4000-8000-000000000000" }) @skip(if: true) { success }
+  documentUpdate(id: "00000000-0000-4000-8000-000000000000", input: { teamId: "00000000-0000-4000-8000-000000000000" }) @skip(if: true) { success }`;
+// Every place may hold pages, so the parent inputs are checked for every repository.
+const PARENT_DOCUMENT_INPUTS = `
+  pageCreate: documentCreate(input: { title: "Planning notes", parentDocumentId: "00000000-0000-4000-8000-000000000000" }) @skip(if: true) { success }
+  pageUpdate: documentUpdate(id: "00000000-0000-4000-8000-000000000000", input: { parentDocumentId: null }) @skip(if: true) { success }`;
+const documentInputs = (teamZones: boolean) => `mutation ValidateDocumentInputs {${teamZones ? TEAM_DOCUMENT_INPUTS : ''}${PARENT_DOCUMENT_INPUTS}
+}`;
+const TEAM_DOCUMENT_FILTER = ', filter: { team: { id: { eq: "00000000-0000-4000-8000-000000000000" } } }';
+
+const DOCUMENT_TEAM_ERRORS = [
+  [/^Cannot query field "team" on type "Document"\./, 'Document.team'],
+  [/^Field "team" is not defined by type "DocumentFilter"\./, 'DocumentFilter.team'],
+  [/^Field "teamId" is not defined by type "DocumentCreateInput"\./, 'DocumentCreateInput.teamId'],
+  [/^Field "teamId" is not defined by type "DocumentUpdateInput"\./, 'DocumentUpdateInput.teamId'],
+  [/^Cannot query field "parentDocument" on type "Document"\./, 'Document.parentDocument'],
+  [/^Field "parentDocumentId" is not defined by type "DocumentCreateInput"\./, 'DocumentCreateInput.parentDocumentId'],
+  [/^Field "parentDocumentId" is not defined by type "DocumentUpdateInput"\./, 'DocumentUpdateInput.parentDocumentId'],
+] as const;
+
 /**
  * Looks up every annotated team (by key or name) and project (by name, in
  * its team): one request, plus one per further 125 team references. A
@@ -84,13 +108,18 @@ export function linearCredentialFailure(detail: string): CheckResult {
 export async function resolveTargets(
   client: LinearClient,
   zones: Iterable<Zone>,
-  { retryDelayMs = TEAMS_RETRY_DELAY_MS, createProjects = false, live = false }: {
+  { retryDelayMs = TEAMS_RETRY_DELAY_MS, createProjects = false, live = false, validateDocumentSchema = false }: {
     retryDelayMs?: number;
     createProjects?: boolean | undefined;
     live?: boolean;
+    validateDocumentSchema?: boolean;
   } = {},
 ): Promise<{ result: CheckResult; credentials?: CheckResult; targets?: ResolvedTargets }> {
   const zoneList = [...zones];
+  const validateTeamZones = validateDocumentSchema && zoneList.some((zone) => zone.project === undefined);
+  const documentCheck = validateDocumentSchema
+    ? `documents(first: 1${validateTeamZones ? TEAM_DOCUMENT_FILTER : ''}) @skip(if: true) { nodes { team { id } parentDocument { id } } }`
+    : '';
   const teamRefs = new Set<string>();
   const projectRefs = new Map<string, { team: string; project: string }>();
   for (const zone of zoneList) {
@@ -126,7 +155,9 @@ export async function resolveTargets(
           teams(first: $first, filter: { or: [{ key: { in: $refs } }, { name: { in: $refs } }] }) { nodes { id key name } }
           ${withProjects ? `projects(first: 250, filter: { name: { in: $names } }) { nodes { id name teams(first: ${PROJECT_TEAMS_PAGE_SIZE}) { nodes { id } pageInfo { hasNextPage } } } pageInfo { hasNextPage } }` : ''}
           ${first ? 'visible: teams(first: 1) { nodes { id } }' : ''}
-        }`,
+          ${first ? documentCheck : ''}
+        }
+        ${first && validateDocumentSchema ? documentInputs(validateTeamZones) : ''}`,
         withProjects ? { refs: batch, first: batch.length * 2, names } : { refs: batch, first: batch.length * 2 },
       );
       teamNodes.push(...data.teams.nodes.filter((team) => !teamNodes.some((known) => known.id === team.id)));
@@ -162,6 +193,15 @@ export async function resolveTargets(
     }
     ({ teamNodes, projectNodes } = found);
   } catch (error) {
+    if (validateDocumentSchema && error instanceof LinearGraphQLError && !isCredentialError(error)) {
+      const field = DOCUMENT_TEAM_ERRORS.find(([pattern]) => pattern.test(error.detail ?? ''))?.[1];
+      if (field !== undefined || error.code === 'GRAPHQL_VALIDATION_FAILED') {
+        const detail = field === undefined
+          ? message('setup.linear-document-schema-validation')
+          : message('setup.linear-document-schema', { field });
+        return { result: failed('annotation-targets', 'linear-document-schema-unsupported', detail) };
+      }
+    }
     if (!isCredentialError(error)) throw error;
     return {
       result: notChecked('annotation-targets', 'needs working Linear credentials'),
@@ -258,15 +298,17 @@ async function createProject(client: LinearClient, firstId: string, name: string
       if (!(error instanceof LinearGraphQLError) || isCredentialError(error)) throw error;
       failure = error;
     }
-    // A renamed project can still own the deterministic id. Only a lookup confirming a different name
-    // justifies retrying with the next id. If our original write landed, the next run re-plans against it.
-    const { projects } = await client.transport.queryLive<{ projects: { nodes: LinearProject[] } }>(
+    // Another project can still own the deterministic id: a renamed one, or an earlier one of the same name that
+    // was deleted (it stays in Linear's trash for 30 days) or archived. Only a lookup confirming such a project
+    // justifies retrying with the next id. If our original write landed, it is live under this name: the next run
+    // re-plans against it.
+    const { projects } = await client.transport.queryLive<{ projects: { nodes: Array<LinearProject & { archivedAt: string | null }> } }>(
       'ProjectByCreationId',
-      'query ProjectByCreationId($id: ID!) { projects(first: 1, includeArchived: true, filter: { id: { eq: $id } }) { nodes { id name } } }',
+      'query ProjectByCreationId($id: ID!) { projects(first: 1, includeArchived: true, filter: { id: { eq: $id } }) { nodes { id name archivedAt } } }',
       { id },
     );
     const existing = projects.nodes.find((project) => project.id === id);
-    if (existing === undefined || existing.name === name) throw failure;
+    if (existing === undefined || (existing.name === name && existing.archivedAt === null)) throw failure;
   }
 }
 

@@ -146,19 +146,21 @@ describe('confirmed initial sync from git to Linear: the conflict mark', () => {
     assert.deepEqual(report.initialSync?.created, ['eng/README.md', CONFLICT, QUOTED]);
     await assertMarked(world, { icon: null, color: null });
     await assertQuotedClear(world);
-    // The mark's requests are its icon and its comment, for the conflicted document only.
+    // The mark's requests are its icon and its comment, for the conflicted document only; the page of `eng/backend/`
+    // is created with the documents.
     const counts = Object.fromEntries(['CreateDocument', 'UpdateDocument', 'FindDocumentComment', 'CommentOnDocument'].map((name) => [name, operations.filter((operation) => operation === name).length]));
-    assert.deepEqual(counts, { CreateDocument: 3, UpdateDocument: 1, FindDocumentComment: 1, CommentOnDocument: 1 });
+    assert.deepEqual(counts, { CreateDocument: 4, UpdateDocument: 1, FindDocumentComment: 1, CommentOnDocument: 1 });
     // I9: at most 1.5 requests per written document plus 5 for the run.
-    assert.ok(operations.length <= 1.5 * 3 + 5, `${operations.length} requests: ${operations.join(', ')}`);
+    assert.ok(operations.length <= 1.5 * 4 + 5, `${operations.length} requests: ${operations.join(', ')}`);
   });
 
   it('an adopted document keeps its own icon in ids; a clear one keeps its icon in Linear, even the orange alert', async () => {
     const world = fakeWorld();
     world.linear.documents = [
-      { id: 'doc-conflict', title: 'backend/conflict', teamId: 'team-eng', createdAt: '2026-01-01T00:00:01Z', content: 'Old text.', icon: 'Book', color: '#5E6AD2' },
+      { id: 'doc-backend', title: 'backend', teamId: 'team-eng', createdAt: '2026-01-01T00:00:00Z' },
+      { id: 'doc-conflict', title: 'conflict', teamId: 'team-eng', parentDocumentId: 'doc-backend', createdAt: '2026-01-01T00:00:01Z', content: 'Old text.', icon: 'Book', color: '#5E6AD2' },
       // Its own icon looks like the conflict mark, but its text holds no conflict: it is not the mark.
-      { id: 'doc-quoted', title: 'backend/quoted', teamId: 'team-eng', createdAt: '2026-01-01T00:00:02Z', content: 'Old text.', ...MARKS.conflict },
+      { id: 'doc-quoted', title: 'quoted', teamId: 'team-eng', parentDocumentId: 'doc-backend', createdAt: '2026-01-01T00:00:02Z', content: 'Old text.', ...MARKS.conflict },
     ];
     const { result, report } = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
@@ -171,7 +173,8 @@ describe('confirmed initial sync from git to Linear: the conflict mark', () => {
   it('an adopted document whose own icon is the orange alert keeps it in ids when the write brings a conflict', async () => {
     const world = fakeWorld();
     world.linear.documents = [
-      { id: 'doc-conflict', title: 'backend/conflict', teamId: 'team-eng', createdAt: '2026-01-01T00:00:01Z', content: 'Old text.', ...MARKS.conflict },
+      { id: 'doc-backend', title: 'backend', teamId: 'team-eng', createdAt: '2026-01-01T00:00:00Z' },
+      { id: 'doc-conflict', title: 'conflict', teamId: 'team-eng', parentDocumentId: 'doc-backend', createdAt: '2026-01-01T00:00:01Z', content: 'Old text.', ...MARKS.conflict },
     ];
     const { result } = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
@@ -193,8 +196,9 @@ describe('confirmed initial sync from git to Linear: the conflict mark', () => {
 
   it('a run stopped between the write and the mark is resumed with the mark and one comment', async () => {
     const world = fakeWorld();
-    // Mutations: the README, the conflicted document, then its mark, which is rate limited.
-    world.linear.writes.rateLimitAt = 3;
+    // Mutations: the README, the page of `eng/backend/`, the conflicted document under it, then its mark, which is
+    // rate limited.
+    world.linear.writes.rateLimitAt = 4;
     const first = await run(world);
     assert.equal(first.result.exitCode, INCOMPLETE_EXIT_CODE, first.result.stderr);
     assert.equal(first.report.code, 'stopped');

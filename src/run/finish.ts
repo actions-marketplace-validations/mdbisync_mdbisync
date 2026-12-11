@@ -5,14 +5,15 @@ import { type ContainerCapacity } from './capacity.ts';
 import { type CaptureResult } from '../sync/capture.ts';
 import { type ConfirmedResult, type PlanReport, type ReverseResult, UPLOAD_TOO_LARGE, type WriteStop } from '../initial-sync/index.ts';
 import { type PullRequestResult, type SyncRecord, type WriteResult } from '../sync/index.ts';
+import { type FormatProblemsResult } from '../sync/format-problems.ts';
 import { PATH_RULE } from '../sync/paths.ts';
 import { type ExitStatus, runEnding } from './exit.ts';
-import { cell } from './summary.ts';
+import { cell, nameCell } from './summary.ts';
 import { writeReportFile } from './output.ts';
 import { type OperationOutcome, type RunWrites } from './operation.ts';
 import { type PreflightOutcome } from './preflight.ts';
 import { type RecordLeftOutRule } from '../codes.ts';
-import { type RefusedPush, landedRefs } from '../state/index.ts';
+import { type RefusedPush, landedRefs, refusalStands } from '../state/index.ts';
 import { type ConflictNotices } from '../sync/marks.ts';
 
 export interface RunReport {
@@ -48,6 +49,8 @@ export interface RunReport {
   sync: SyncReport | null;
   /** A sync run's step 2, the sync pull request; null for other runs and when capture stopped before it. */
   pullRequest: PullRequestResult | null;
+  /** A sync run's step 6, the format problems pull request; null for other runs and when the run stopped before it. */
+  formatProblems: FormatProblemsResult | null;
   capture: Pick<CaptureResult, 'ok' | 'changed' | 'removed' | 'heldRemovals' | 'blocked' | 'leftOut' | 'writeBackWarnings' | 'stopped' | 'rebuiltIds'> | null;
   /** Documents created or overwritten in Linear by this run. */
   writtenCount: number;
@@ -100,7 +103,10 @@ export interface RunReport {
     moved?: boolean;
     reformattedCount?: number;
   } | null;
-  /** A push of this run was refused because a ref had moved under it: another run recorded first. */
+  /**
+   * A push of this run was refused because a ref had moved under it, and no further try of it went through
+   * (`refusalStands`).
+   */
   atomicPushRefused: boolean;
   /**
    * Refs of refused pushes that the remote holds at the value pushed (`landedRefs`); 0 expected, since every
@@ -108,11 +114,14 @@ export interface RunReport {
    * ref when the remote holds the push's whole result (another run pushed identical commits).
    */
   partialRefUpdates: number;
-  /** Each push refused for its leases; when git reported a ref updated, git's output, the value sent and the remote's refs. */
+  /** Each push refused for its leases, with git's output, the values sent, the remote's refs and any further try. */
   refusedPushes: RefusedPush[];
   /** A sync run skipped a document because it changed in Linear after the capture. */
   skippedConcurrentDocument: boolean;
-  /** The tracked branch's commit a sync run took in (fetched at its start); null for other runs. */
+  /**
+   * The tracked branch's commit a sync run fetched at its start; null for other runs. A run that merges the sync pull
+   * request takes in that merge too, which this does not name: the merge's own push run names it.
+   */
   capturedTrackedTip: string | null;
   /** A sync run's longest time from a document's re-read to its write's answer, in milliseconds; null when it wrote none. */
   rereadWindowMs: number | null;
@@ -178,10 +187,14 @@ export interface SyncReport {
 export interface ConfirmedReport {
   complete: boolean;
   created: string[];
+  /** Folders without a text the run gave a new page. */
+  createdPages: string[];
   overwritten: string[];
   unchanged: string[];
   skippedCompleted: string[];
   trashed: string[];
+  /** Left-out files whose waiting document, the unfinished run's write only, went to Linear's trash. */
+  trashedForLeftOut: string[];
   leftOutAtWrite: ConfirmedResult['leftOutAtWrite'];
   failed: ConfirmedResult['failed'];
   notAttempted: string[];
@@ -213,6 +226,7 @@ export function toRunReport(outcome: OperationOutcome): RunReport {
     initialSync: confirmed === undefined ? null : toConfirmedReport(confirmed),
     capture: captureReport(outcome.captured),
     pullRequest: outcome.sync?.pullRequest ?? null,
+    formatProblems: outcome.sync?.formatProblems ?? null,
     sync: null,
     writtenCount: confirmed === undefined ? 0 : confirmed.created.length + confirmed.overwritten.length,
     skippedCompletedCount: confirmed?.skippedCompleted.length ?? reverse?.skippedCompleted.length ?? 0,
@@ -303,6 +317,7 @@ function toSyncRunReport(outcome: OperationOutcome, write: WriteResult): RunRepo
     initialSync: null,
     capture: captureReport(outcome.captured),
     pullRequest: outcome.sync?.pullRequest ?? null,
+    formatProblems: outcome.sync?.formatProblems ?? null,
     sync: {
       complete: write.complete,
       updated: write.updated,
@@ -357,7 +372,7 @@ function pathsOf(outcome: OperationOutcome): RunReport['paths'] {
 function raceFacts(outcome: OperationOutcome) {
   const write = outcome.sync?.write;
   return {
-    atomicPushRefused: outcome.refusedPushes.length > 0,
+    atomicPushRefused: outcome.refusedPushes.some(refusalStands),
     partialRefUpdates: outcome.refusedPushes.reduce((sum, push) => sum + landedRefs(push).length, 0),
     refusedPushes: [...outcome.refusedPushes],
     skippedConcurrentDocument: write?.skipped.some((entry) => entry.reason === 'edited-in-linear' || entry.reason === 'missing-in-linear') ?? false,
@@ -385,7 +400,7 @@ function faultFacts(outcome: OperationOutcome, stop: WriteStop | undefined, fail
     writesAfterLimit: outcome.writesAfterStop ?? 0,
     failedWriteRecorded: failed.some((entry) => recorded.has(entry.path)),
     endpointLimitHeadersPresent: endpointHeaders.length > 0 && endpointHeaders.every((name) => outcome.summary.includes(`| ${cell(name)} |`)),
-    rejectedDocumentNamed: rejected.length > 0 && rejected.every((entry) => outcome.summary.includes(cell(entry.path))),
+    rejectedDocumentNamed: rejected.length > 0 && rejected.every((entry) => outcome.summary.includes(`| ${nameCell(entry.path)} |`)),
   };
 }
 
@@ -393,10 +408,12 @@ function toConfirmedReport(result: ConfirmedResult): ConfirmedReport {
   return {
     complete: result.complete,
     created: result.created,
+    createdPages: result.createdPages,
     overwritten: result.overwritten,
     unchanged: result.unchanged,
     skippedCompleted: result.skippedCompleted,
     trashed: result.trashed,
+    trashedForLeftOut: result.trashedForLeftOut,
     leftOutAtWrite: result.leftOutAtWrite,
     failed: result.failed,
     notAttempted: result.notAttempted,

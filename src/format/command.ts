@@ -245,7 +245,7 @@ function fix(paths: readonly string[], cwd: string): CommandResult {
   for (const [file, findings] of decisive) {
     if (!failing.has(file)) continue;
     const reported = new Set(before.filter((finding) => finding.file === file).map((finding) => finding.rule));
-    before.push(...findings.filter((finding) => !FIXED_RULES.has(finding.rule) && !reported.has(finding.rule)));
+    for (const finding of findings) if (!FIXED_RULES.has(finding.rule) && !reported.has(finding.rule)) before.push(finding);
   }
   const changed: string[] = [];
   const moved: string[] = [];
@@ -272,13 +272,39 @@ function fix(paths: readonly string[], cwd: string): CommandResult {
       ...imageLines.map((line) => ({ file, line, rule: 'image-made-link' as const, message: LINT_WARNINGS['image-made-link'] })),
       ...textLines.map((line) => ({ file, line, rule: 'link-text-from-url' as const, message: LINT_WARNINGS['link-text-from-url'] })),
     ];
-    madeLinks.push(...made.sort((a, b) => a.line - b.line));
+    for (const warning of made.sort((a, b) => a.line - b.line)) madeLinks.push(warning);
   }
   const stdout = changed.map((file) => `${lineText(file)}: fixed\n`).join('')
     + moved.map((file) => `${lineText(file)}: moved while fix ran; left unchanged\n`).join('')
     + describe(findings);
   const kept = new Set(moved);
   return { exitCode: stdout === '' ? 0 : 1, stdout: stdout + describeWarnings(madeLinks) + warnings(files.filter((file) => !kept.has(file)), cwd), stderr: '' };
+}
+
+/**
+ * What `fix` does to one document's text, as the command decides it for a
+ * file: `text` is its output (the text itself when `fix` leaves it to its
+ * author) and `findings` what lint reports of that output. The check for
+ * duplicate titles across files and for refused uploads is the caller's.
+ */
+export function fixDocument(file: string, text: string, linkedFileExists: (url: string) => boolean): { text: string; findings: Finding[] } {
+  const options = { linkedFileExists };
+  const before = lintText(file, text, options);
+  const linked = before.some((finding) => finding.rule === 'image-not-in-repository') ? withWebImageLinks(text) : undefined;
+  // A text with web images is judged by its text with them written as links, as `fix` judges it.
+  const judged = linked === undefined ? before : lintText(file, linked.text, options).filter((finding) => finding.rule !== 'content-too-long');
+  if (judged.some((finding) => !FIXED_RULES.has(finding.rule))) {
+    const reported = new Set(before.map((finding) => finding.rule));
+    return { text, findings: [...before, ...(linked === undefined ? [] : judged.filter((finding) => !FIXED_RULES.has(finding.rule) && !reported.has(finding.rule)))] };
+  }
+  let fixed: string;
+  try {
+    fixed = linked === undefined ? fixText(text, options) : linearForm(linked.text, options) ?? text;
+  } catch (error) {
+    if (error instanceof MarkdownLimitError) return { text, findings: [...before, complexity(file)] };
+    throw error;
+  }
+  return fixed === text ? { text, findings: before } : { text: fixed, findings: lintText(file, fixed, options) };
 }
 
 /**

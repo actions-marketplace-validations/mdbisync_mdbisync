@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "id": "L2-52",
+  "slice": "mini",
+  "mode": "local",
+  "setup": {
+    "state": "converged",
+    "fixtures": [
+      "mini",
+      "title-paths"
+    ],
+    "teamZoneLock": true
+  },
+  "steps": [
+    {
+      "kind": "linear",
+      "action": "create-page",
+      "args": {
+        "actor": "editor-a",
+        "target": "project-document"
+      }
+    },
+    {
+      "kind": "run",
+      "action": "settle",
+      "args": {}
+    },
+    {
+      "kind": "run",
+      "action": "upgrade",
+      "args": {}
+    },
+    {
+      "kind": "run",
+      "action": "sync",
+      "args": {}
+    }
+  ],
+  "checks": {
+    "invariants": {
+      "I1": {
+        "required": false,
+        "reason": "The sync after the upgrade stops on the state the old release wrote; the stop is the expected result."
+      },
+      "I2": {
+        "required": false,
+        "reason": "The sync after the upgrade stops on the state the old release wrote; the stop is the expected result."
+      },
+      "I3": {
+        "required": true
+      },
+      "I4": {
+        "required": true
+      },
+      "I5": {
+        "required": true
+      },
+      "I6": {
+        "required": false,
+        "reason": "The sync after the upgrade stops on the state the old release wrote; the stop is the expected result."
+      },
+      "I7": {
+        "required": false,
+        "reason": "The sync after the upgrade stops on the state the old release wrote; the stop is the expected result."
+      },
+      "I8": {
+        "required": true
+      },
+      "I9": {
+        "required": true
+      }
+    },
+    "assertions": [
+      {
+        "subject": "runs.last.summary.code",
+        "operator": "equal",
+        "expected": "state-from-1-0"
+      },
+      {
+        "subject": "runs.last.writes.total",
+        "operator": "equal",
+        "expected": 0
+      },
+      {
+        "subject": "nesting.changedSinceUpgrade",
+        "operator": "equal",
+        "expected": []
+      },
+      {
+        "subject": "nesting.lostIds",
+        "operator": "equal",
+        "expected": []
+      }
+    ]
+  }
+}

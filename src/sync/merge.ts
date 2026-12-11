@@ -8,22 +8,27 @@ import { readAnnotation } from '../mapping/index.ts';
 import { MAPPING_FILE_BYTES, MAPPING_TREE_BYTES, MappingBlobBudget, MappingBlobBudgetError, readableBlob } from '../mapping/blobs.ts';
 import { mapTree, requireReadableAnnotations } from '../mapping/mapping.ts';
 import { type TreeEntry, listPaths } from '../state/objects.ts';
-import { lintInTree, splitFile } from '../format/index.ts';
+import { lintInTree, lintRecorded, splitFile } from '../format/index.ts';
+import { NOT_IN_LINEAR_EXPORT, type LintRule } from '../format/rules.ts';
 import { LINEAR_FACTS, type LinearFacts, lengthRefusal } from '../linear/index.ts';
-import { MARKDOWN_EXTENSION, type MappedDocument, type Place, type RepositoryMapping } from '../mapping/index.ts';
+import { MARKDOWN_EXTENSION, type MappedDocument, type Nesting, type Place, type RepositoryMapping } from '../mapping/index.ts';
 import { findFileLinks } from '../initial-sync/uploads.ts';
 import { type StructuralResult, type StructuralSummary, type Version, detectConflicts, mergeMarkdown, resolveStructural } from '../merge/index.ts';
 import { MarkdownLimitError } from '../format/markdown.ts';
 import { type Git, type IdMap, type Oid, INITIAL_SYNC_FROM_LINEAR_RECORD, NEUTRAL_IDENTITY, buildTree, checkRepoPath, commitTree, isAncestor, listTree, placeEntries, readBlobs, readIds, showCommit } from '../state/index.ts';
 import { message } from '../messages.ts';
 import { type FileLeftOutRule } from '../codes.ts';
+import { onlyHookFixes } from './fix-hooks.ts';
 
 /** A synchronized file of one side: its path, blob, Linear title and place. */
 export interface SideFile {
   path: string;
   oid: Oid;
+  /** The path below its zone folder, without `.md` (`MappedDocument.title`). */
   title: string;
   place: Place;
+  /** Its parent folder and its title under it. */
+  nesting: Nesting;
 }
 
 /** A document that stays: the same id, perhaps at a new path (a rename or a move across folders). */
@@ -36,8 +41,10 @@ export interface KeepChange {
   to: string;
   /** The body changed (front matter does not count). */
   content: boolean;
-  /** The title changed. */
+  /** The title under its parent changed. */
   title: boolean;
+  /** The parent folder changed (in the same place, or with the place). */
+  parent: boolean;
   /** The project or team changed. */
   place: boolean;
   /** A neutral comment for the document once it is written (its Linear title was set back). */
@@ -54,6 +61,8 @@ export interface CreateChange {
    */
   restore?: {
     id: string;
+    /** The file's path before Linear removed it. */
+    from: string;
     /** The summary entry when Linear no longer has the document. */
     gone: StructuralSummary;
     /** Set when Linear no longer has it: the id the new document gets. */
@@ -94,6 +103,14 @@ export interface LocalMerge {
   linear: Map<string, SideFile>;
   /** Synchronized files of the merge result, by path. */
   result: Map<string, SideFile>;
+  /** The merge result's zones as parent documents and pages, by zone folder (see `RepositoryMapping.nesting`). */
+  resultNesting: RepositoryMapping['nesting'];
+  /** The `linear` tip's zones as parent documents and pages, by zone folder. */
+  linearNesting: RepositoryMapping['nesting'];
+  /** The merge result's zones, by annotated folder. */
+  resultZones: RepositoryMapping['zones'];
+  /** The `linear` tip's zones, by annotated folder. */
+  linearZones: RepositoryMapping['zones'];
   /** Files of the merge result the sync leaves out (lint, title, collisions); their documents stay as they are. */
   leftOut: Array<{ path: string; rules: FileLeftOutRule[] }>;
   /** What Linear must change, in path order; documents that need nothing are absent. */
@@ -122,7 +139,8 @@ export interface HeldRename {
  * Merges `tracked` into `linear` with git's merge (renames detected) and
  * compares the result with the `linear` tip. `ids` maps the tip's
  * synchronized paths to documents; a path whose document is unknown is
- * created.
+ * created. A release in `ids` chooses the merge base of its paths, so the
+ * caller passes only releases it verified (`dropUnverifiedReleases`).
  */
 export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdMap, facts: LinearFacts = LINEAR_FACTS, options: MergeOptions = {}): Promise<LocalMerge> {
   let mergeTracked = tracked;
@@ -148,7 +166,7 @@ export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdM
   const { base, renames, resolved } = await mergeWithMarkers(git, linear, mergeTracked, ids, options.knownId, mergeBase, true);
   const { tree, unresolved: conflicts } = resolved;
 
-  const linearSide = await synchronizedFiles(git, linear, facts, ids);
+  const linearSide = await synchronizedFiles(git, linear, facts, { recorded: true, observedRepairs: ids });
   const resultSide = await synchronizedFiles(git, tree, facts);
   const conflicted = new Set(conflicts);
 
@@ -156,6 +174,7 @@ export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdM
   const unchanged: KeepChange[] = [];
   const held: HeldRename[] = [];
   const claimed = new Set<string>();
+  const unsyncedLinearPaths = new Set(linearSide.mapping.unsynced.map(({path}) => path));
   const blobs = await readBlobs(git, [...linearSide.files.values(), ...resultSide.files.values()].map((file) => file.oid));
   const body = (oid: Oid) => splitFile((blobs.get(oid) as Buffer).toString('utf8')).body;
 
@@ -183,7 +202,9 @@ export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdM
     if (to === undefined) {
       // A file the merge result keeps but the sync leaves out: its document stays as it was.
       if (resultSide.leftOutPaths.has(from)) continue;
-      changes.push({ kind: 'trash', id: entry.id, path: from });
+      // Capture can record an id for a blocked document without recording a file.
+      // An earlier record may still hold the path as a symlink or another unsynced entry.
+      if (linearSide.mapping.files.has(from) || unsyncedLinearPaths.has(from)) changes.push({ kind: 'trash', id: entry.id, path: from });
       continue;
     }
     claimed.add(to);
@@ -196,7 +217,7 @@ export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdM
       const input = { base: { path: from, text: '' }, git: version, linear: null };
       const restored = await resolveStructural(input);
       const gone = (await resolveStructural({ ...input, linearGone: true })).summary as StructuralSummary;
-      changes.push({ kind: 'create', path: to, restore: { id: entry.id, gone } });
+      changes.push({ kind: 'create', path: to, restore: { id: entry.id, from, gone } });
       if (restored.summary !== null) resolved.decided.push({ path: to, summary: restored.summary });
       continue;
     }
@@ -206,12 +227,13 @@ export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdM
       from,
       to,
       content: previous === undefined || body(previous.oid) !== body(next.oid),
-      title: previous === undefined || previous.title.normalize('NFC') !== next.title.normalize('NFC'),
+      title: previous === undefined || previous.nesting.title.normalize('NFC') !== next.nesting.title.normalize('NFC'),
+      parent: previous === undefined || previous.nesting.parent !== next.nesting.parent,
       place: previous === undefined || placeKey(previous.place) !== placeKey(next.place),
     };
     const comment = resolved.comments.get(from);
     if (comment !== undefined && (change.title || change.place)) change.comment = comment;
-    if (change.content || change.title || change.place) changes.push(change);
+    if (change.content || change.title || change.parent || change.place) changes.push(change);
     else unchanged.push(change);
   }
   /** The tip's README without a document that git renamed to `path`, when the merge result no longer holds it. */
@@ -260,6 +282,10 @@ export async function mergeLocally(git: Git, linear: Oid, tracked: Oid, ids: IdM
     decided: resolved.decided,
     linear: linearSide.files,
     result: resultSide.files,
+    resultNesting: resultSide.mapping.nesting,
+    linearNesting: linearSide.mapping.nesting,
+    resultZones: resultSide.mapping.zones,
+    linearZones: linearSide.mapping.zones,
     leftOut: resultSide.leftOut,
     changes,
     unchanged: unchanged.sort((a, b) => compare(a.to, b.to)),
@@ -314,17 +340,75 @@ export interface MarkedMerge {
  * `ids` maps `linearSide`'s paths to documents. With `echo` (step 3 only),
  * a conflict Linear still holds as the sync wrote it, which the tracked
  * branch resolves, is merged from its earlier versions. It writes objects
- * only.
+ * only. `absentBase` paths merge as added on both sides.
  */
-export async function mergeWithMarkers(git: Git, linearSide: Oid, gitSide: Oid, ids: IdMap, knownId?: MergeOptions['knownId'], explicitBase?: Oid, echo = false): Promise<MarkedMerge> {
+export async function mergeWithMarkers(git: Git, linearSide: Oid, gitSide: Oid, ids: IdMap, knownId?: MergeOptions['knownId'], explicitBase?: Oid, echo = false, absentBase: ReadonlySet<string> = new Set()): Promise<MarkedMerge> {
+  // Paths whose base text one side never had (a README capture took a folder page's Linear text into while git's was
+  // left out): both sides added the file, and a difference is a conflict, never one side's edit of the other's.
+  if (absentBase.size > 0) {
+    const from = explicitBase ?? await mergeBaseOf(git, linearSide, gitSide);
+    explicitBase = await treeCommit(git, await placeEntries(git, from, new Map([...absentBase].map((path) => [path, null]))), from);
+  }
   const base = explicitBase ?? await mergeBaseOf(git, linearSide, gitSide);
-  const merged = await git.run(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', ...(explicitBase === undefined ? [] : [`--merge-base=${explicitBase}`]), linearSide, gitSide], { okCodes: [0, 1] });
-  const [gitTree, ...rest] = merged.stdout.toString('utf8').split('\0');
-  if (gitTree === undefined || !/^[0-9a-f]{40,64}$/.test(gitTree)) throw new Error(message('sync.no-merge-tree'));
-  const unmerged = [...new Set(rest.filter((path) => path !== ''))].sort(compare);
+  const merged = await mergeAfterHookFixes(git, linearSide, gitSide, explicitBase, explicitBase === undefined ? base : undefined);
+  ({ linearSide, gitSide } = merged);
+  const { tree: gitTree, unmerged } = merged;
   const renames = await renamesBetween(git, base, gitSide);
   const resolved = await resolveConflicts(git, { base, linear: linearSide, tracked: gitSide, tree: gitTree, unmerged, renames, ids, knownId, echo });
   return { base, renames, resolved };
+}
+
+/** git's merge of two sides once fixing hooks' changes have yielded, and the side commits it merged. */
+interface HookFixMerge {
+  tree: Oid;
+  /** Paths git could not merge. */
+  unmerged: string[];
+  linearSide: Oid;
+  gitSide: Oid;
+}
+
+/**
+ * git's merge of `linearSide` and `gitSide` over `base`, where a side that
+ * changed a conflicting file only through fixing hooks (CI's fix of the
+ * other side's earlier text, see `onlyHookFixes`) yields that file: the
+ * other side's version is merged without markers, and the hooks format it
+ * again on the next check. A file a person edited on both sides stays a
+ * conflict. The yielding side is replaced by a commit over it that holds
+ * the other side's version of those files; it writes objects only. A path
+ * whose text in `explicitBase` is not the sides' own merge base's (a
+ * released batch's earlier text) never yields: the history read from that
+ * base would not hold every change the merge sees. `naturalBase` is the
+ * sides' merge base when the caller already has it.
+ */
+async function mergeAfterHookFixes(git: Git, linearSide: Oid, gitSide: Oid, explicitBase?: Oid, naturalBase?: Oid): Promise<HookFixMerge> {
+  const gitMerge = async () => {
+    const merged = await git.run(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', ...(explicitBase === undefined ? [] : [`--merge-base=${explicitBase}`]), linearSide, gitSide], { okCodes: [0, 1] });
+    const [tree, ...rest] = merged.stdout.toString('utf8').split('\0');
+    if (tree === undefined || !/^[0-9a-f]{40,64}$/.test(tree)) throw new Error(message('sync.no-merge-tree'));
+    return { tree, unmerged: [...new Set(rest.filter((path) => path !== ''))].sort(compare) };
+  };
+  const first = await gitMerge();
+  if (first.unmerged.length === 0) return { ...first, linearSide, gitSide };
+  const natural = naturalBase ?? await mergeBaseOf(git, linearSide, gitSide);
+  const base = explicitBase ?? natural;
+  const blobAt = async (commit: Oid, path: string) => (await git.objectInfo(`${commit}:${path}`))?.oid ?? null;
+  const yieldGit = new Set<string>();
+  const yieldLinear = new Set<string>();
+  for (const path of first.unmerged) {
+    if (explicitBase !== undefined && (await blobAt(explicitBase, path)) !== (await blobAt(natural, path))) continue;
+    if (await onlyHookFixes(git, base, gitSide, path)) yieldGit.add(path);
+    else if (await onlyHookFixes(git, base, linearSide, path)) yieldLinear.add(path);
+  }
+  if (yieldGit.size === 0 && yieldLinear.size === 0) return { ...first, linearSide, gitSide };
+  if (yieldGit.size > 0) gitSide = await treeCommit(git, await takePaths(git, gitSide, linearSide, yieldGit), gitSide);
+  if (yieldLinear.size > 0) linearSide = await treeCommit(git, await takePaths(git, linearSide, gitSide, yieldLinear), linearSide);
+  return { ...(await gitMerge()), linearSide, gitSide };
+}
+
+/** git's clean merge of two commits once fixing hooks' changes have yielded (`mergeAfterHookFixes`); null when a conflict remains. */
+export async function cleanMergeAfterHookFixes(git: Git, linearSide: Oid, gitSide: Oid): Promise<Oid | null> {
+  const merged = await mergeAfterHookFixes(git, linearSide, gitSide);
+  return merged.unmerged.length === 0 ? merged.tree : null;
 }
 
 /** The path a change is listed under: where the document's file is after the run, or was before a trash. */
@@ -346,9 +430,11 @@ export interface Side {
 /**
  * The files of a commit or tree that are synchronized: mapped, and neither
  * reported by the linter, nor with a title Linear refuses, nor colliding.
- * The same rules as the initial sync's plan.
+ * The same rules as the initial sync's plan. With `recorded`, the commit is
+ * one of the `linear` chain, which `lintRecorded` judges.
  */
-async function synchronizedFiles(git: Git, treeish: Oid, facts: LinearFacts, observedRepairs?: IdMap): Promise<Side> {
+async function synchronizedFiles(git: Git, treeish: Oid, facts: LinearFacts, options: { recorded?: boolean; observedRepairs?: IdMap } = {}): Promise<Side> {
+  const lint = options.recorded === true ? lintRecorded : lintInTree;
   const entries = await listTree(git, treeish, MAPPING_TREE_BYTES);
   requireReadableAnnotations(entries);
   const budget = new MappingBlobBudget();
@@ -359,10 +445,10 @@ async function synchronizedFiles(git: Git, treeish: Oid, facts: LinearFacts, obs
   const leftOut: Array<{ path: string; rules: FileLeftOutRule[] }> = [];
   const leave = (path: string, rules: FileLeftOutRule[]) => leftOut.push({ path, rules: [...new Set(rules)].sort() });
   for (const document of mapping.documents) {
-    const rules: FileLeftOutRule[] = lintInTree(document.path, (blobs.get(document.oid) as Buffer).toString('utf8'), mapping.files).map((finding) => finding.rule);
-    if (lengthRefusal({ title: document.title }, facts) !== undefined) rules.push('title-too-long');
+    const rules: FileLeftOutRule[] = lint(document.path, (blobs.get(document.oid) as Buffer).toString('utf8'), mapping.files).map((finding) => finding.rule);
+    if (lengthRefusal({ title: document.nesting.title }, facts) !== undefined) rules.push('title-too-long');
     // A checked repair's source is an observation used only for comparison, never a writable result.
-    const repair = observedRepairs?.get(document.path)?.pullRewrite;
+    const repair = options.observedRepairs?.get(document.path)?.pullRewrite;
     const observed = repair !== undefined && createHash('sha256').update(blobs.get(document.oid)!).digest('hex') === repair.hash;
     if (rules.length > 0 && !observed) leave(document.path, rules);
     else files.set(document.path, toSideFile(document));
@@ -374,11 +460,21 @@ async function synchronizedFiles(git: Git, treeish: Oid, facts: LinearFacts, obs
 }
 
 /**
- * The files of a commit or tree the sync leaves out, with their rules: the
- * list a merge gives for its result, for a run that has nothing to merge.
+ * The files the `linear` tip leaves out, with their rules: the list a merge
+ * gives for its result, for a run that has nothing to merge. `writable`
+ * names the files the tip records as left out only for constructs Linear's
+ * export never holds: a release that held a file back for them left it out,
+ * and the sync writes it now.
  */
-export async function leftOutFiles(git: Git, treeish: Oid, facts: LinearFacts = LINEAR_FACTS): Promise<Array<{ path: string; rules: FileLeftOutRule[] }>> {
-  return (await synchronizedFiles(git, treeish, facts)).leftOut;
+export async function tipLeftOut(git: Git, tip: Oid, facts: LinearFacts = LINEAR_FACTS): Promise<{ leftOut: Array<{ path: string; rules: FileLeftOutRule[] }>; writable: string[] }> {
+  const leftOut: Array<{ path: string; rules: FileLeftOutRule[] }> = [];
+  const writable: string[] = [];
+  for (const entry of (await synchronizedFiles(git, tip, facts, { recorded: true })).leftOut) {
+    const rules = entry.rules.filter((rule) => !NOT_IN_LINEAR_EXPORT.has(rule as LintRule));
+    if (rules.length > 0) leftOut.push({ path: entry.path, rules });
+    else writable.push(entry.path);
+  }
+  return { leftOut, writable };
 }
 
 /** Commits of the `linear` chain examined for a file's last synchronized version: those that change it or a file it links. */
@@ -407,7 +503,7 @@ export async function lastSynchronized(
   oldest?: Oid,
 ): Promise<{ commit: Oid; file: SideFile; text: string } | null> {
   for (const commit of await baselineCommits(git, linear, path, oldest)) {
-    const file = await synchronizedAt(git, commit, path, facts, sides);
+    const file = await synchronizedAt(git, commit, path, facts, sides, true);
     if (file !== undefined) return { commit, file, text: ((await readBlobs(git, [file.oid])).get(file.oid) as Buffer).toString('utf8') };
   }
   return null;
@@ -430,9 +526,12 @@ export async function baselineCommits(git: Git, linear: Oid, path: string, oldes
   return linked.length === 0 ? versions : await log([path, ...linked]);
 }
 
-/** The file at `path` as `commit` synchronizes it, or undefined when the sync leaves it out there. Calls that share `sides` read each commit once. */
-export async function synchronizedAt(git: Git, commit: Oid, path: string, facts: LinearFacts, sides: Map<Oid, Promise<Side>>): Promise<SideFile | undefined> {
-  if (!sides.has(commit)) sides.set(commit, synchronizedFiles(git, commit, facts));
+/**
+ * The file at `path` as `commit` synchronizes it, or undefined when the sync leaves it out there. Calls that share
+ * `sides` read each commit once, and pass the same `recorded`: whether the commits are the `linear` chain's.
+ */
+export async function synchronizedAt(git: Git, commit: Oid, path: string, facts: LinearFacts, sides: Map<Oid, Promise<Side>>, recorded = false): Promise<SideFile | undefined> {
+  if (!sides.has(commit)) sides.set(commit, synchronizedFiles(git, commit, facts, { recorded }));
   return (await (sides.get(commit) as Promise<Side>)).files.get(path);
 }
 
@@ -459,7 +558,7 @@ async function linkedFiles(git: Git, commits: readonly Oid[], path: string): Pro
 }
 
 function toSideFile(document: MappedDocument): SideFile {
-  return { path: document.path, oid: document.oid, title: document.title, place: document.place };
+  return { path: document.path, oid: document.oid, title: document.title, place: document.place, nesting: document.nesting };
 }
 
 export interface MergeOptions {
@@ -499,7 +598,7 @@ export interface Resolved {
   /** A document's path on the `linear` tip → the comment it gets once written. */
   comments: Map<string, string>;
   /** A result path → the document Linear removed, to restore there. */
-  restores: Map<string, { id: string; gone: StructuralSummary }>;
+  restores: Map<string, NonNullable<CreateChange['restore']>>;
   marked: string[];
   decided: Decided[];
 }
@@ -621,7 +720,7 @@ async function resolveConflicts(git: Git, input: ConflictInput): Promise<Resolve
     let summary = result.summary;
     if (result.kind === 'linear-deleted-git-changed' && result.path !== null) {
       const id = basePath === null ? undefined : await knownId(basePath);
-      if (id !== undefined) out.restores.set(result.path, { id, gone: gone! });
+      if (id !== undefined && basePath !== null) out.restores.set(result.path, { id, from: basePath, gone: gone! });
       else summary = gone!;
     }
     if (result.path !== null && result.conflicts.length > 0) out.marked.push(result.path);
@@ -701,7 +800,7 @@ function echoedConflicts(git: Git, linear: Oid): (base: TreeEntry, tracked: Tree
 }
 
 /** Renames git detects between two commits: old path → new path. */
-async function renamesBetween(git: Git, from: Oid, to: Oid): Promise<Map<string, string>> {
+export async function renamesBetween(git: Git, from: Oid, to: Oid): Promise<Map<string, string>> {
   const { stdout } = await git.run(['diff', '--no-ext-diff', '--no-textconv', '--find-renames', '--diff-filter=R', '--name-status', '-z', from, to]);
   const parts = stdout.toString('utf8').split('\0');
   const renames = new Map<string, string>();

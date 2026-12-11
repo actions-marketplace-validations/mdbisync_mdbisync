@@ -5,8 +5,12 @@
 import { isScalar, parseDocument, visit } from 'yaml';
 import { type CheckResult, failed, passed, warning } from './report.ts';
 import { message } from '../messages.ts';
+import { type Git, GitOutputLimitError } from '../state/git.ts';
+import { PROJECT_URL } from '../version.ts';
 
 export const PRE_COMMIT_CONFIG = '.pre-commit-config.yaml';
+/** The largest `.pre-commit-config.yaml` read from a commit; a larger one is refused unread. */
+export const HOOK_CONFIG_BYTES = 1024 * 1024;
 export const SECURITY_ALIAS = 'security';
 export const LINEAR_FORMAT_HOOK = 'linear-format';
 /** The Gitleaks option that makes it ignore inline `gitleaks:allow` comments. */
@@ -23,8 +27,33 @@ export interface HookConfig {
   hooks: Array<{ id: string; repo: string; alias?: string; command?: string }>;
   /** Whether every hook selected by `pre-commit run security` checks each filename independently. */
   securityBatchable?: boolean;
+  /**
+   * Whether every hook selected by `pre-commit run security` is known to run on every file it is given, Markdown
+   * included: a local hook, or the pinned private-key hook, with no option that selects files.
+   */
+  securityCoversFiles?: boolean;
+  /**
+   * The names of the security hooks known to get every file, `always_run` or not: local hooks with no option that
+   * selects files. Unset when merged options may change what a hook selects.
+   */
+  securityEveryFileNames?: string[];
   /** Set when the file exists but is not a pre-commit configuration. */
   invalid?: string;
+}
+
+/**
+ * The commit's `.pre-commit-config.yaml` as `readHookConfig` reads it. A file over `maxBytes` is invalid and is not
+ * read: anyone who can push could otherwise make every run load and parse a file of any size.
+ */
+export async function readTrackedHookConfig(git: Git, commit: string, maxBytes = HOOK_CONFIG_BYTES): Promise<HookConfig> {
+  let blob: Buffer | null;
+  try {
+    blob = await git.readBlob(`${commit}:${PRE_COMMIT_CONFIG}`, maxBytes);
+  } catch (error) {
+    if (error instanceof GitOutputLimitError) return { hooks: [], invalid: message('setup.hooks-too-large', { file: PRE_COMMIT_CONFIG, bytes: String(maxBytes) }) };
+    throw error;
+  }
+  return readHookConfig(blob?.toString('utf8') ?? null);
 }
 
 /** Reads `.pre-commit-config.yaml`; null text means the file does not exist. */
@@ -43,7 +72,13 @@ export function readHookConfig(text: string | null): HookConfig {
   // Remote hook defaults are not resolved here, and merged options are not
   // trusted to keep a hook file-local. Unknown effective aliases may select
   // hooks that inspect more than their file arguments.
-  let securityBatchable = !merges && !/!!merge|!<|%TAG/.test(text);
+  // A top-level `files` or `exclude` narrows what every hook selects.
+  const narrowed = isRecord(data) && ('files' in data || 'exclude' in data);
+  let securityBatchable = !merges && !/!!merge|!<|%TAG/.test(text) && !narrowed;
+  let securityCoversFiles = securityBatchable;
+  const everyFileNames: string[] = [];
+  // Every security hook's name, or null for one whose name pre-commit takes from a manifest this does not read.
+  const securityNames: Array<string | null> = [];
   for (const repo of repos) {
     if (!isRecord(repo)) continue;
     if (!Array.isArray(repo.hooks)) continue;
@@ -54,20 +89,43 @@ export function readHookConfig(text: string | null): HookConfig {
       if (typeof hook.id !== 'string') continue;
       if (selectedBySecurity(hook)) {
         securityBatchable &&= fileLocalHook(source, pinned, hook);
+        securityCoversFiles &&= selectsEveryFile(source, pinned, hook);
+        const name = source === 'local' && typeof hook.name === 'string' ? hook.name : null;
+        securityNames.push(name);
+        if (name !== null && selectsEveryFile(source, pinned, hook)) everyFileNames.push(name);
       } else if (typeof hook.alias !== 'string') {
-        // The pinned manifest defines no aliases. Other remote hooks might.
+        // The pinned manifest defines no aliases. Other remote hooks might; this project's own manifest does not.
         securityBatchable &&= LOCAL_REPOS.has(source) || pinned;
+        securityCoversFiles &&= LOCAL_REPOS.has(source) || pinned || source === PROJECT_URL && OWN_HOOKS.has(hook.id);
       }
       const command = [hook.entry, ...(Array.isArray(hook.args) ? hook.args : [])].filter((part) => typeof part === 'string').join(' ');
       hooks.push({ id: hook.id, repo: source, ...(typeof hook.alias === 'string' ? { alias: hook.alias } : {}), ...(command ? { command } : {}) });
     }
   }
-  return { hooks, securityBatchable };
+  // pre-commit shows a hook by its name: only names that tell the security hooks apart say which hook ran.
+  const distinct = securityNames.every((name) => name !== null && securityNames.indexOf(name) === securityNames.lastIndexOf(name));
+  const trusted = !merges && !/!!merge|!<|%TAG/.test(text) && !narrowed && distinct;
+  return { hooks, securityBatchable, securityCoversFiles, ...(trusted ? { securityEveryFileNames: everyFileNames } : {}) };
+}
+
+/** The hooks this project's own `.pre-commit-hooks.yaml` defines, none of them with an alias. */
+const OWN_HOOKS: ReadonlySet<string> = new Set([LINEAR_FORMAT_HOOK, `${LINEAR_FORMAT_HOOK}-check`]);
+
+/**
+ * Whether pre-commit hands this hook every file it is given: a local hook selects every file by default, and the
+ * pinned private-key hook every text file, Markdown included. A remote hook's own manifest may select files.
+ * `always_run` adds nothing here: without an option that selects files, such a hook gets every file as well.
+ */
+function selectsEveryFile(repo: string, pinned: boolean, hook: Record<string, unknown>): boolean {
+  if (['files', 'exclude', 'types', 'types_or', 'exclude_types'].some((key) => key in hook)) return false;
+  return repo === 'local' || pinned && hook.id === 'detect-private-key';
 }
 
 function fileLocalHook(repo: string, pinned: boolean, hook: Record<string, unknown>): boolean {
-  // These options can select files and stages, but cannot change how a hook checks a file.
-  const selection = ['id', 'name', 'alias', 'description', 'files', 'exclude', 'types', 'types_or', 'exclude_types', 'stages', 'require_serial', 'verbose', 'pass_filenames', 'always_run'];
+  // These options cannot change how a hook checks a file. Options that select files (`files`, `exclude`, `types`,
+  // `types_or`, `exclude_types`) are left out: a hook that checks only some files of a batch still reports the whole
+  // batch as passed, so another set's file in it would pass without any security hook checking it.
+  const selection = ['id', 'name', 'alias', 'description', 'stages', 'require_serial', 'verbose', 'pass_filenames', 'always_run'];
   if (hook.pass_filenames !== undefined && hook.pass_filenames !== true) return false;
   if (hook.always_run !== undefined && hook.always_run !== false) return false;
   if (repo === 'local' && hook.language === 'pygrep') {

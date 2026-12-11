@@ -29,6 +29,7 @@
       "docs/handbook/faq/equipment.md",
       "eng/platform/README.md"
     ],
+    "createdPages": [],
     "overwritten": [
       "eng/platform/decisions/adr-001-route-cache-warm-up.md"
     ],
@@ -37,6 +38,7 @@
     ],
     "skippedCompleted": [],
     "trashed": [],
+    "trashedForLeftOut": [],
     "leftOutAtWrite": [],
     "failed": [],
     "notAttempted": [],
@@ -46,6 +48,7 @@
   },
   "sync": null,
   "pullRequest": null,
+  "formatProblems": null,
   "capture": null,
   "writtenCount": 4,
   "skippedCompletedCount": 0,

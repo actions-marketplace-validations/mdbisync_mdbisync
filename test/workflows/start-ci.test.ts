@@ -54,7 +54,7 @@ describe('pre-commit template: CI on the fixing commit', () => {
   });
 
   it('dispatches its own workflow even when the repository has no other CI', async () => {
-    assert.ok(Object.hasOwn(workflow.on, 'workflow_dispatch'));
+    assert.equal(workflow.on.workflow_dispatch, null);
     const { status, output, calls } = await start('');
     assert.equal(status, 0, output);
     assert.equal(calls.length, 1);
@@ -80,7 +80,7 @@ describe('pre-commit template: CI on the fixing commit', () => {
     const { status, output, calls } = await start('tests.yml, lint.yaml\nbuild.yml');
     assert.equal(status, 0, output);
     assert.deepEqual(calls.map((call) => /\/actions\/workflows\/([^/]+)\/dispatches/.exec(call)?.[1]), ['pre-commit.yml', 'tests.yml', 'lint.yaml', 'build.yml']);
-    for (const call of calls) assert.ok(call.includes('--data {"ref":"mdbisync/linear"}'), call);
+    for (const call of calls) assert.ok(call.endsWith('--data {"ref":"mdbisync/linear"}'), call);
   });
 
   it('refuses a list entry that is not a workflow file name, before it starts anything', async () => {

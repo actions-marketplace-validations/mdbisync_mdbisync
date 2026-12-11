@@ -6,19 +6,18 @@ import { type AuthContext, LinearClient, type LinearReads, LinearStoppedError, R
 import { type RepositoryMapping, loadMapping } from '../mapping/index.ts';
 import {
   type FailureCode,
-  PRE_COMMIT_CONFIG,
   type ResolvedTargets,
   type SetupReport,
   type StateRefusal,
   checkGitHub,
   checkSyncState,
   isCredentialError,
-  readHookConfig,
+  readTrackedHookConfig,
   renderSetupSummary,
   renderStateRefusal,
   runSetupCheck,
 } from '../setup/index.ts';
-import { type CommitIdentity, type FetchedState, type Git, NEUTRAL_IDENTITY, PushedKey, fetchState, initialPullRequestPending, isAncestor, pendingInitialRecords, readInitialSyncProgress, suspendedBranch, trustedObservation } from '../state/index.ts';
+import { type CommitIdentity, type FetchedState, type Git, NEUTRAL_IDENTITY, PushedKey, fetchState, initialPullRequestPending, isAncestor, pendingInitialRecords, readInitialSyncProgress, suspendedBranch, trustedObservation, writtenBy10 } from '../state/index.ts';
 import { type CheckClock } from '../pull-request/index.ts';
 import { type RunInputs } from './inputs.ts';
 import { type PREFLIGHT_COMMANDS } from '../commands.ts';
@@ -110,7 +109,8 @@ export async function runPreflight(
     // The sync builds only on a `linear` it wrote: a commit someone else pushed there would reach its pull request unchecked.
     const linear = fetched.state.linear;
     const untrusted = linear !== null && !(await trustedObservation(git, linear, fetched.tracked, pushedKey(inputs)));
-    const refusal = checkSyncState(fetched.state, inputs.state, { initialSyncUnfinished: unfinished, linearUntrusted: untrusted, initialPullRequestPending: pending });
+    const old = await writtenBy10(git, fetched.state.ids, fetched.state.linear);
+    const refusal = checkSyncState(fetched.state, inputs.state, { writtenBy10: old, initialSyncUnfinished: unfinished, linearUntrusted: untrusted, initialPullRequestPending: pending });
     if (refusal !== null) return { operation, ok: false, code: refusal.code, summary: renderStateRefusal(refusal), refusal };
   } else if (options.refusePendingInitialPullRequest === true) {
     // A new initial sync to Linear may replace an abandoned snapshot once
@@ -126,7 +126,7 @@ export async function runPreflight(
   }
 
   const mapping = await loadMapping(git, fetched.tracked);
-  const hooks = readHookConfig(await readTrackedFile(git, fetched.tracked, PRE_COMMIT_CONFIG));
+  const hooks = await readTrackedHookConfig(git, fetched.tracked);
   const syncBranches = [inputs.state.syncBranch, suspendedBranch(inputs.state)];
   const github = await checkGitHub({ ...inputs.github, commit: fetched.tracked, syncBranches, ...(options.fetch ? { fetch: options.fetch } : {}) });
 
@@ -139,18 +139,19 @@ export async function runPreflight(
   let minted = false;
   const reads = options.reads;
   const runOptions = { ...tokenOptions, onRevokeError, ...(options.tokenLifecycle ? { lifecycle: options.tokenLifecycle } : {}) };
-  const withToken = <T>(work: (token: { accessToken: string | (() => Promise<string>); scope: string[]; context: AuthContext }) => Promise<T>) => {
+  // Requests survive another run of the same Linear app revoking the shared token (`TokenRenewal`).
+  const withToken = <T>(work: (token: { accessToken: () => Promise<string>; renew: (rejected: string) => Promise<string>; scope: string[]; context: AuthContext }) => Promise<T>) => {
     const known = reads?.token;
-    if (known != null) return withDeferredRunToken(credentials, known, runOptions, (token) => work({ ...token, accessToken: () => token.accessToken() }));
+    if (known != null) return withDeferredRunToken(credentials, known, runOptions, (token) => work(token));
     return withRunToken(credentials, runOptions, (token) => {
       reads?.tokenMinted(token.scope, token.context);
-      return work(token);
+      return work({ ...token, accessToken: token.current });
     });
   };
   try {
     return await withToken(async (token) => {
       minted = true;
-      const linear = new LinearClient({ ...tokenOptions, token: token.accessToken, auth: token.context, ...(reads ? { reads } : {}) });
+      const linear = new LinearClient({ ...tokenOptions, token: token.accessToken, renewToken: token.renew, auth: token.context, ...(reads ? { reads } : {}) });
       let setup: SetupReport | undefined;
       try {
         const { report, targets } = await runSetupCheck({ mapping, hooks, github, linear: { client: linear, scope: token.scope }, createProjects: inputs.createProjects });
@@ -194,8 +195,4 @@ function outcome(operation: Operation, report: SetupReport): PreflightOutcome {
   const result: PreflightOutcome = { operation, ok: report.ok, summary: renderSetupSummary(report), setup: report };
   if (report.code !== undefined) result.code = report.code;
   return result;
-}
-
-async function readTrackedFile(git: Git, commit: string, path: string): Promise<string | null> {
-  return (await git.readBlob(`${commit}:${path}`))?.toString('utf8') ?? null;
 }

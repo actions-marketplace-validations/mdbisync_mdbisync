@@ -38,7 +38,7 @@ const TREE = {
   'eng/backend/notes.md': `# Notes\n\n${CANARY}\n`,
   'eng/notes/README.md': `---\nlinear-project: Field notes\n---\n\n# Field notes\n\n${CANARY}\n`,
   'eng/notes/plan.md': `# Plan\n\n${CANARY}\n`,
-  'eng/notes/formula.md': `# Formula\n\nWater is H~2~O. ${CANARY}\n`,
+  'eng/notes/formula.md': `# Formula\n\nWater is wet.[^1] ${CANARY}\n\n[^1]: A note.\n`,
   'combined/README.md': `---\nlinear-team: Docs\nlinear-project: Handbook\n---\n\n# Handbook\n\n${CANARY}\n`,
   'combined/Guide.md': `# Guide\n\n${CANARY}\n`,
   'combined/guide.md': `# guide\n\n${CANARY}\n`,
@@ -122,9 +122,10 @@ describe('initial sync dry run', () => {
   const linearWithDocuments = () => {
     const world = fakeWorld();
     world.linear.documents = [
-      { id: 'doc-notes', title: 'backend/notes', teamId: 'team-eng', createdAt: '2026-01-01T00:00:01Z' },
-      { id: 'doc-retired', title: 'backend/retired', teamId: 'team-eng', createdAt: '2026-01-01T00:00:02Z' },
-      { id: 'doc-archived', title: 'backend/archived', teamId: 'team-eng', createdAt: '2026-01-01T00:00:03Z', archivedAt: '2026-01-02T00:00:00Z' },
+      { id: 'doc-backend', title: 'backend', teamId: 'team-eng', createdAt: '2026-01-01T00:00:00Z' },
+      { id: 'doc-notes', title: 'notes', teamId: 'team-eng', parentDocumentId: 'doc-backend', createdAt: '2026-01-01T00:00:01Z' },
+      { id: 'doc-retired', title: 'retired', teamId: 'team-eng', parentDocumentId: 'doc-backend', createdAt: '2026-01-01T00:00:02Z' },
+      { id: 'doc-archived', title: 'archived', teamId: 'team-eng', parentDocumentId: 'doc-backend', createdAt: '2026-01-01T00:00:03Z', archivedAt: '2026-01-02T00:00:00Z' },
       { id: 'doc-formula', title: 'formula', projectId: 'project-api', createdAt: '2026-01-01T00:00:04Z' },
       { id: 'doc-elsewhere', title: 'plan', projectId: 'project-other', createdAt: '2026-01-01T00:00:05Z' },
     ];
@@ -145,13 +146,14 @@ describe('initial sync dry run', () => {
       trash: ['eng/doc-retired.md'],
       remove: [],
       paths: ['combined/README.md', 'eng/README.md', 'eng/backend/notes.md', 'eng/doc-retired.md', 'eng/notes/README.md', 'eng/notes/plan.md'],
+      folderPages: [],
     });
     assert.deepEqual(report.summary?.leftOut, ['combined/Guide.md', 'combined/guide.md', 'eng/notes/formula.md']);
     assert.deepEqual(report.summary?.collisionPaths, ['combined/Guide.md', 'combined/guide.md']);
     assert.deepEqual(report.summary?.leftOutFiles.find((entry) => entry.path === 'eng/notes/formula.md'), {
       path: 'eng/notes/formula.md',
-      rules: ['subscript'],
-      lines: [3],
+      rules: ['footnote'],
+      lines: [3, 5],
       documentId: 'doc-formula',
     });
 
@@ -160,8 +162,8 @@ describe('initial sync dry run', () => {
     assert.ok(!summary.includes(CANARY), 'the job summary holds content');
     assert.match(summary, /## Setup check/);
     assert.match(summary, /## Initial sync from git to Linear: dry run\n\nNothing was written\./);
-    assert.match(summary, /^\| eng\/doc-retired\.md \| team "ENG" \| doc-retired \|$/m);
-    assert.match(summary, /^\| combined\/Guide\.md \| duplicate-title \|  \| combined\/guide\.md \|$/m);
+    assert.match(summary, /^\| `eng\/doc-retired\.md` \| `team "ENG"` \| `doc-retired` \|$/m);
+    assert.match(summary, /^\| `combined\/Guide\.md` \| duplicate-title \|  \| `combined\/guide\.md` \|$/m);
 
     // Mint, one setup read, one list of the three places together, revoke; nothing else.
     const graphql = world.requests.filter((request) => request === `POST ${LINEAR_API}/graphql`);
@@ -186,6 +188,17 @@ describe('initial sync dry run', () => {
     MARKUP_TEXTS.forEach((title, index) => assert.ok(!summary.includes(token(index)) && !report.includes(token(index)), title));
   });
 
+  it('counts and lists the page a folder without a README gets, as the confirmed run creates it', async () => {
+    const result = await run(fakeWorld(), { MDBISYNC_DIRECTION: 'git-to-linear' });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const report = await readReport();
+    assert.deepEqual(report.summary?.plan.folderPages, ['eng/backend']);
+    const summary = await readFile(summaryFile(), 'utf8');
+    assert.match(summary, /^- create 5 documents, and 1 folder page holding only its folder's name;$/m);
+    assert.match(summary, /^### Create folder pages \(1\)$/m);
+    assert.ok(tableRows(summary).some((row) => row[0] === 'eng/backend' && row[1] === 'team "ENG"'));
+  });
+
   it('L1-13 (dry run): every lint error and both colliding files are left out, with their rules', async () => {
     await run(fakeWorld(), { MDBISYNC_DIRECTION: 'git-to-linear' });
     const report = await readReport();
@@ -194,7 +207,7 @@ describe('initial sync dry run', () => {
       [
         ['combined/Guide.md', ['duplicate-title'], ['combined/guide.md']],
         ['combined/guide.md', ['duplicate-title'], ['combined/Guide.md']],
-        ['eng/notes/formula.md', ['subscript'], []],
+        ['eng/notes/formula.md', ['footnote'], []],
       ],
     );
     assert.deepEqual(report.summary?.plan.trash, []);
@@ -328,9 +341,9 @@ describe('initial sync dry run: documents the uploads would leave out', () => {
 
     assert.ok(!summary.includes(CANARY), 'the job summary holds content');
     assert.match(summary, /- leave out 3 files, which stay in git only until they are fixed\./);
-    assert.match(summary, /^\| eng\/big\.md \| upload-too-large \|  \| eng\/files\/scan\.bin \|$/m);
-    assert.match(summary, /^\| eng\/video\.md \| upload-too-large \|  \| eng\/raw\/recording\.mp4 \|$/m);
-    assert.match(summary, /^\| eng\/packed\.md \| upload-unreadable \|  \| eng\/raw\/second\.zip, eng\/raw\/archive\.zip \|$/m);
+    assert.match(summary, /^\| `eng\/big\.md` \| upload-too-large \|  \| `eng\/files\/scan\.bin` \|$/m);
+    assert.match(summary, /^\| `eng\/video\.md` \| upload-too-large \|  \| `eng\/raw\/recording\.mp4` \|$/m);
+    assert.match(summary, /^\| `eng\/packed\.md` \| upload-unreadable \|  \| `eng\/raw\/second\.zip`, `eng\/raw\/archive\.zip` \|$/m);
   });
 
   it('lists the same documents, rules and files that the confirmed run leaves out at the write', async () => {
@@ -432,7 +445,7 @@ describe('initial sync dry run: documents linking LFS objects missing from the r
       LEFT_OUT.map(({ path, rule, files }) => ({ path, rules: [rule], lines: [], files })),
     );
     assert.ok(!summary.includes(CANARY), 'the job summary holds content');
-    assert.match(summary, /^\| eng\/lost\.md \| upload-unreadable \|  \| eng\/media\/photo\.png \|$/m);
+    assert.match(summary, /^\| `eng\/lost\.md` \| upload-unreadable \|  \| `eng\/media\/photo\.png` \|$/m);
   });
 
   it('lists the same documents, rules and files that the confirmed run leaves out at the write', async () => {

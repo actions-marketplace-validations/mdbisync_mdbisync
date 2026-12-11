@@ -79,6 +79,29 @@ compile cache in `node_modules/.cache/test-compile-cache`. With an option it
 does not take (`--experimental-test-coverage`, `--test-only`, ...), it runs
 `node --test` itself, with Node's file order and one CPU less.
 
+A file whose recorded duration in `test/durations.json` is long runs as
+several parts side by side, each in its own process with every n-th of the
+file's tests (`tools/test-parts.ts`); together the parts run each test once.
+Reports give `tools/test-parts.ts` as the location of a part's tests, while a
+failure's stack names the test file's line. `--test-shard=i/n` splits the
+files and parts by the same recorded durations, so CI's shards take about as
+long as each other. The recorded durations are what the files take on CI's
+runners: the times of a file's top-level tests in the shards' reports add up
+to its entry. After a change that makes a file much longer or shorter, update
+its entry and commit `test/durations.json`. `npm run test:durations` records
+the durations of the last full local run instead; a machine that runs many
+test files at once weighs them differently from CI's runners, so its numbers
+can leave the shards uneven.
+
+The generated corpus takes about half a minute of CPU to build, so test files
+read it through `cachedCorpus` (`test/corpus/cache.ts`), which keeps one copy
+in `node_modules/.cache/test-corpus` until the generator, the fixture bank,
+`package-lock.json` or `src/` changes. CI builds the copies most files read
+before its tests start (`node tools/test-corpus-prebuild.ts`), so that cost
+does not land on whichever test comes first. Sync tests that start from the same
+repositories and initial sync build them once per process and copy them for
+each test (`copyFixture` and `copyWorld`).
+
 `npm test` needs no network or accounts. Scenarios that commit as a person
 go through released pre-commit hooks, which need npm 11.16.0 or newer; with
 an older npm those runs are reported as blocked by the environment.
@@ -195,10 +218,14 @@ node test/e2e/harness/cli.ts sweep                            # remove leftovers
 `Ctrl-C` lets the running scenarios finish with their cleanup and skips the
 rest; a second `Ctrl-C` stops at once and keeps shared reservations for
 verified recovery.
-`run` exits with 1 when a scenario or its cleanup fails, or when a scenario
-on the expected-red list passes, and 0 otherwise, even when scenarios are
-env-blocked or expected-red. When one of these fails the run, it first prints
-a `run fails:` line for each reason, with the ids. Any command also exits with 1
+`run` exits with 1 when a scenario, its setup initial sync, or its cleanup
+fails, or when a scenario on the expected-red list passes. A failed setup
+initial sync counts even when the scenario is reported as `env-blocked`.
+Rerun the batch if a Linear outage stopped the sync. Other `env-blocked`
+results and `expected-red` results allow the run to pass.
+On failure, `run` prints a `run fails:` line for each reason, with the
+scenario ids. The run report and evidence summary also list failed setup
+initial syncs. Any command also exits with 1
 when the harness itself stops with an error, 2 for an unknown command and
 130 after a second `Ctrl-C`.
 
@@ -337,7 +364,12 @@ drivers. Shared control updates fail closed when Git access fails.
 
 A run writes `report.md` and `report.json` in its report folder, and one
 folder per scenario under `runs/<scenario>-<run id>/` with the harness log,
-the engine's inputs and outputs, and the evidence the checks read.
+the engine's inputs and outputs, and the evidence the checks read. Each
+local engine run's `engine-<n>/` folder keeps its `report.json`,
+`exit.json` (exit code, signal, timeout, duration, and whether its report
+was `read`, `unreadable` or `missing`) and `engine.stderr` (the end of its
+stderr, with the run's credentials masked); the runs of one parallel step
+add their index (`exit.0.json`, `engine.0.stderr`).
 
 When a pull in the person's clone fails, that folder gets a
 `person-git-*.txt` file with the clone's state at that moment (HEAD, the
@@ -361,7 +393,7 @@ borrowed from the shared cache. Other results remove it.
 | `pass` | every step ran and every check held |
 | `fail` | a check failed or a step broke on a scenario that is not on the expected-red list, or the harness itself broke: its reason then starts with `harness:` (a step the harness cannot run yet) or `harness error:` (any other error of the harness) |
 | `expected-red` | the scenario is on the expected-red list and failed for a product reason: the engine answered "not implemented", a product step failed, or a check did not hold |
-| `env-blocked` | the environment could not run it: missing configuration, Linear budget, runner, corpus or browser, or the engine stopped at its setup check on the test environment's own credentials (`missing-permission`, say) and no later run got past it, unless the scenario's own credentials fault caused it; the reason says which, with the setup item and its detail |
+| `env-blocked` | the environment could not run it: missing configuration, Linear budget, runner, corpus or browser, or the engine stopped at its setup check on the test environment's own credentials (`missing-permission`, say) and no later run got past it, unless the scenario's own credentials fault caused it; or the setup's initial sync did not succeed (a non-zero exit such as `state-moved`, a crash, a timeout, no readable report or no `linear` state ref), named with its exit code and the end of its stderr; the reason says which, with the setup item and its detail |
 | `skipped` | not run: deferred, or stopped before its turn |
 
 The reason column lists the checks that did not hold, by name. `I1` to

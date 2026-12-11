@@ -215,8 +215,9 @@ Blocks:
   section, and closing a section closes the sections inside it. `fix`
   writes them so, with one `+++` line for each section closed. A section
   line without a title that would open a section inside another one, or a
-  `>>>` line without a title after a `+++` line closed its sections, is
-  left to you (`section-opener`).
+  `>>>` line without a title after a `+++` line closed its sections, or
+  two `>>>` lines on one line (`>>> >>> Notes`), is left to you
+  (`section-opener`).
 - A section marker is a run of `+` signs followed by a space, a tab or
   the line's end; Linear writes a section's title line as `+++ Title`.
   A run of more than three signs is a section marker too, and `fix`
@@ -562,6 +563,28 @@ silently; change the file yourself. The exceptions are
 Linear keeps where it can, and HTTP(S) images, which `fix` writes as links
 ([`image-not-in-repository`](#image-not-in-repository)).
 
+### Which rules hold a file back
+
+The sync checks every file before it writes to Linear. A finding holds the
+file back, and its document stays as it is, when Linear would refuse the
+document or corrupt it: text that moves, is dropped or splits, a link
+that loses its URL, or text Linear shows differently while its export
+writes the same Markdown, so the change never comes back (a table cell's
+`#`, a tilde subscript). Any other finding leaves the text in its place and
+loses only formatting, or reports text Linear's own export writes: the sync
+writes such a file, and what Linear drops comes back as a change in the
+sync pull request. A file an earlier release held back for such a finding
+is written on the next run. `upload-file-refused` is reported for a file
+that is not a document, and the sync's upload check decides on it. When a
+held-back file reaches the synchronized branch without the hook, the sync
+opens the
+[format problems pull request](sync-cycle.md#the-format-problems-pull-request)
+with what `fix` writes for it and the findings left to you.
+
+| Holds the file back | Written to Linear |
+| --- | --- |
+| `footnote`, `subscript`, `table-escaped-pipe`, `table-hash-cell`, `image-in-link`, `content-too-long`, `markdown-complexity`, `duplicate-title`, `link-scheme`, `link-without-text`, `git-conflict-marker`, `section-opener`, `url-in-html`, `block-first-in-list-item`, `section-marker-text`, `plus-line-in-item`, `tab-indentation`, `image-not-in-repository`, `image-file-missing`, `document-in-assets-folder` | `table-list-cell`, `table-quote-cell`, `table-alignment`, `link-title`, `image-title`, `code-in-emphasis`, `hard-break-backslash`, `setext-heading-lines`, `table-header-pipe`, `code-span-padding`, `hard-break-in-heading`, `number-paragraph`, `tab-reference-layout`, `space-reference-edge`, `unplaced-link`, `list-after-item-text`, `list-number-too-long`, `ordered-task-list` |
+
 ### `footnote`
 
 Footnotes are dropped. Linear keeps the reference as plain text and drops
@@ -693,8 +716,9 @@ destinations, each written in full, would take the text over 250,000
 characters, paragraphs whose inline syntax, or whose many lines continued
 without their quote or list prefix, would take too long to parse,
 long chains of tables that each end at a line without a pipe right above
-the next table, and paragraphs with many space references (`&#32;`)
-where one of them cannot become a space. This keeps traversal and formatting bounded independently
+the next table, nested lists that take too much work to format with reference
+links, and paragraphs with many space references (`&#32;`) where one of
+them cannot become a space. This keeps traversal and formatting bounded independently
 of the text length. `fix` writes every row of a table with as many cells as its
 header, the form Linear stores, so a wide header over many short rows grows
 far beyond its source. It also writes every reference link (`[text][ref]`)
@@ -720,6 +744,13 @@ it (two before a line ending make a line break), `fix` checks each
 reference by itself, reading the paragraph again for each, and stops at a
 budget. Write that reference as a plain space or leave it out, or split
 the paragraph.
+
+A document with many nested list items using reference links and a large
+set of link definitions can exceed the formatting limit. `lint` reports
+`markdown-complexity`, `fix` leaves the file unchanged, and sync skips the
+change for that document. Use inline links in nested lists or split the
+document.
+
 For example, this generates a document that exceeds the nesting limit:
 
 ```javascript
@@ -756,9 +787,10 @@ Two or more files map to one document title. Their paths differ only in
 letter case or Unicode normalization, and Linear cannot tell them apart.
 Every such file is reported. Each finding names up to three of the other
 files and counts the rest (`and 5 more`). The rule compares only the files a run is given: a commit hook
-sees the staged files, so a new file that collides with one already
-committed is reported by `pre-commit run --all-files` (as the CI example
-runs it), not at commit time.
+sees the staged files and the CI example checks the pull request's files, so
+a new file that collides with one already committed is reported by
+`pre-commit run --all-files` and by the sync, not at commit time or in a pull
+request's CI run.
 
 ```text
 guides/Install.md
@@ -984,9 +1016,10 @@ A line starting with >>> opens a collapsible section in Linear, which fix
 cannot write here: a section line without a title would open a section
 inside another one, or a >>> line without a title follows a +++ line that
 closed its sections, or a ++++ line, code or HTML would take in a closing
-line. Close a >>> section with a >>> line and a +++ section with a +++
-line, or start the line with \>. Linear writes a section without a title
-as `+++ `, which reads as a closing line when a section is open.
+line, or two >>> lines start on one line (>>> >>> Notes). Close a >>>
+section with a >>> line and a +++ section with a +++ line, or start the
+line with \>. Linear writes a section without a title as `+++ `, which
+reads as a closing line when a section is open.
 
 Elsewhere `fix` writes a `>>>` line as Linear's section (see
 [What `fix` changes](#what-fix-changes)).
@@ -1024,6 +1057,7 @@ escape or a character reference spells it, so fix cannot write it as a link.
 Write it in angle brackets or as a link. For example,
 `<https://www.example.com/a_b>` is a link `fix` writes. Until then, `fix`
 leaves the file as it is; the sync sends it unchanged.
+Lint can also flag adjacent addresses discovered in the same run of plain text.
 
 ```markdown
 See "www.example.com/a\_b" for details.
@@ -1189,7 +1223,8 @@ Instead, fix the path, or add the missing file in the same change.
 A file named as the sync names a captured upload fails the upload check:
 documents that link it are blocked when they change in Linear. When the
 sync captures a file uploaded in Linear, it names it by its content's
-SHA-256 and the extension of its type (`<sha256>.png`). A later sync checks
+SHA-256 and the extension of its type (`<sha256>.png`, or `<sha256>-1.png`
+when that name is taken). A later sync checks
 such a file again before a document links it, and a file an earlier, weaker
 check admitted, such as an SVG with HTML inside it, no longer passes. `lint`
 reports every such file under the paths it checks, so `mdbisync lint` with
@@ -1366,10 +1401,17 @@ never passes.
 ### In CI
 
 Copy [examples/pre-commit.yml](../examples/pre-commit.yml) to
-`.github/workflows/pre-commit.yml` in the synchronized repository. On every
-pull request it runs the whole pre-commit configuration, commits the fixes
-to the pull request branch and runs the checks again, so the branch reaches
-`main` in Linear's form. Details:
+`.github/workflows/pre-commit.yml` in the synchronized repository. It runs
+the whole pre-commit configuration and can commit fixes to a pull request
+branch so the files reach `main` in Linear's form.
+
+- The files are those changed between the pull request's base and its head
+  (`pre-commit run --from-ref <base> --to-ref HEAD`). Both hook passes use
+  `--all-files` on every dispatch, when a pull request changes
+  `.pre-commit-config.yaml`, or when its base is unavailable in the checkout.
+- The sync also lints every mapped file before writing to Linear. It can
+  catch cross-file findings missed by a changed-files run, such as a broken
+  image link in an unchanged file.
 
 - The hooks are the pull request's own code, so they run in the
   `pre-commit hooks` job, which can only read the repository and holds no
@@ -1385,8 +1427,8 @@ to the pull request branch and runs the checks again, so the branch reaches
   prints a ready-to-apply patch.
 - The jobs use the exact head of the pull request; if the branch moves
   before the push, the push fails without overwriting the newer commits.
-- It dispatches this workflow again on the fixing commit, so all three
-  checks come from real jobs on that head. It creates no check runs itself.
+- The publish job dispatches this workflow again on the fixing commit.
+  Findings in any tracked file can fail the `pre-commit` check on that head.
   Dispatch runs only verify the fixed head: if hooks change it again, the
   run fails with a patch instead of pushing or dispatching again. A pull
   request without fixes shows `pre-commit fixes` as skipped.
@@ -1395,19 +1437,23 @@ to the pull request branch and runs the checks again, so the branch reaches
 - On self-hosted runners, the jobs are kept apart only when each job gets a
   fresh runner (ephemeral runners); otherwise the hooks can leave files
   behind for the next job on that machine.
-- A push with the workflow's token starts no other workflows, so the
+- A push with the workflow's token runs no other workflows, so the
   repository's other CI must be started on the fixing commit: give each of
   those workflows a `workflow_dispatch:` trigger and list their files in the
   repository variable `MDBISYNC_CI_WORKFLOWS` (for example
   `tests.yml lint.yml`, separated by spaces or commas). The job starts this
-  workflow and the listed ones on the pull request's branch after it pushes a fix. Until those checks pass
+  workflow and the listed ones on the pull request's branch after it pushes
+  a fix. GitHub may still show `pull_request` runs for the fixing commit as
+  awaiting approval; they need no approval and can be left as they are,
+  because the dispatched runs give the checks. Until those checks pass
   on the fixing commit, the sync does not merge its pull request: it expects
   every check that ran on the pull request's earlier heads
   ([the sync pull request](usage.md#the-sync-pull-request)).
 
-Dispatch runs must enforce the same checks as pull-request runs; do not make
-their tests optional through dispatch inputs or event conditions. The sync
-counts a check by its name and the GitHub Actions App, whichever event ran
-it ([the sync pull request](usage.md#the-sync-pull-request)).
-Updating the formatter example requires enabling its `workflow_dispatch`
-trigger on the default branch too.
+Keep the configured hooks required on both triggers. The sync counts a
+check by its name and the GitHub Actions App, whichever event ran it
+([the sync pull request](usage.md#the-sync-pull-request)). Rerun `mdbisync init`
+with the same release pin to upgrade the previous unedited generated workflow,
+or apply the example's changes to your customized copy. Include the updated
+`workflow_dispatch` trigger on the default branch and remove the former
+`base` input from dispatch scripts.

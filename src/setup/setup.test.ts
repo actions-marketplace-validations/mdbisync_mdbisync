@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import { LinearClient } from '../linear/index.ts';
 import { type RepositoryMapping, resolveZones } from '../mapping/index.ts';
 import {
@@ -8,11 +8,17 @@ import {
   checkLinearFormatHook,
   checkSecurityHooks,
   checkSyncState,
+  PRE_COMMIT_CONFIG,
   readHookConfig,
+  readTrackedHookConfig,
   renderSetupSummary,
   runSetupCheck,
   securityHooks,
 } from './index.ts';
+import { HOOK_CONFIG_BYTES } from './hooks.ts';
+import { securityHookIds } from '../sync/security.ts';
+import { type Git } from '../state/index.ts';
+import { type Fixture, createFixture } from '../state/test-helpers.ts';
 import { FAKE_APP_IDENTITY, FAKE_APP_SLUG, GITHUB_API, LINEAR_API, SYNC_BRANCHES, fakeFetch, fakeWorld } from './test-helpers.ts';
 import { resolveTargets } from './linear.ts';
 import { DEFAULT_STATE_CONFIG } from '../state/index.ts';
@@ -36,7 +42,7 @@ const PRE_COMMIT = `repos:
 const target = (world: ReturnType<typeof fakeWorld>) => ({ repository: 'owner/repo', token: 'gh-token', commit: 'a'.repeat(40), apiUrl: GITHUB_API, syncBranches: SYNC_BRANCHES, fetch: fakeFetch(world), readRetryDelaysMs: [0, 0] });
 
 function mapping(annotations: RepositoryMapping['annotations']): RepositoryMapping {
-  return { annotations, zones: resolveZones(annotations).zones, problems: [], documents: [], unsynced: [], leftOut: [], files: new Set<string>() };
+  return { annotations, zones: resolveZones(annotations).zones, problems: [], documents: [], nesting: new Map(), unsynced: [], leftOut: [], files: new Set<string>() };
 }
 
 const MINI = mapping([
@@ -86,6 +92,49 @@ repos:
     assert.equal(config.securityBatchable, true);
   });
 
+  it('never batches a security hook that selects files, since it may check only some files of a batch', () => {
+    const config = (options: string) => readHookConfig(`repos:\n  - repo: local\n    hooks:\n      - { id: keys, alias: security, language: pygrep, entry: KEY${options} }\n`);
+    assert.equal(config('').securityBatchable, true);
+    for (const options of [', files: ^docs/', ', exclude: ^notes/', ', types: [markdown]', ', types_or: [markdown]', ', exclude_types: [json]']) {
+      assert.equal(config(options).securityBatchable, false, options);
+    }
+  });
+
+  it('knows a security configuration covers every file only when no security hook selects files or runs without them', () => {
+    const config = (repo: string, hook: string) => readHookConfig(`repos:\n  - ${repo}\n    hooks:\n      - ${hook}\n`);
+    const local = 'repo: local';
+    assert.equal(config(local, '{ id: keys, alias: security, language: pygrep, entry: KEY }').securityCoversFiles, true);
+    assert.equal(config(local, '{ id: gitleaks, alias: security, language: docker_image, entry: scan }').securityCoversFiles, true);
+    assert.equal(config('repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c', '{ id: detect-private-key, alias: security }').securityCoversFiles, true);
+    for (const options of [', files: ^docs/', ', exclude: ^notes/', ', types: [markdown]', ', types_or: [markdown]', ', exclude_types: [json]']) {
+      assert.equal(config(local, `{ id: keys, alias: security, language: pygrep, entry: KEY${options} }`).securityCoversFiles, false, options);
+    }
+    // Without an option that selects files, an always_run hook gets every file as well.
+    const always = config(local, '{ id: scan, name: Scan, alias: security, language: system, entry: scan, always_run: true }');
+    assert.equal(always.securityCoversFiles, true);
+    assert.deepEqual(always.securityEveryFileNames, ['Scan']);
+    assert.deepEqual(config(local, '{ id: scan, name: Scan, alias: security, language: system, entry: scan, always_run: true, types: [python] }').securityEveryFileNames, []);
+    // A top-level `files` or `exclude` narrows every hook.
+    for (const top of ['exclude: \\.md$', 'files: ^src/']) {
+      const narrowed = readHookConfig(`${top}\nrepos:\n  - repo: local\n    hooks:\n      - { id: scan, name: Scan, alias: security, language: pygrep, entry: KEY, always_run: true }\n`);
+      assert.equal(narrowed.invalid, undefined, top);
+      assert.equal(narrowed.securityCoversFiles, false, top);
+      assert.equal(narrowed.securityBatchable, false, top);
+      assert.equal(narrowed.securityEveryFileNames, undefined, top);
+    }
+    // Hooks that only share a name, or a remote security hook whose name its manifest gives, say nothing by name.
+    const twoScans = readHookConfig('repos:\n  - repo: local\n    hooks:\n      - { id: a, name: Scan, alias: security, language: system, entry: a, always_run: true }\n      - { id: b, name: Scan, alias: security, language: system, entry: b, types: [python] }\n');
+    assert.equal(twoScans.securityEveryFileNames, undefined);
+    const withRemote = readHookConfig('repos:\n  - repo: local\n    hooks:\n      - { id: a, name: Scan, alias: security, language: system, entry: a, always_run: true }\n  - repo: https://github.com/gitleaks/gitleaks\n    rev: v8.0.0\n    hooks:\n      - { id: gitleaks, alias: security }\n');
+    assert.equal(withRemote.securityEveryFileNames, undefined);
+    // This project's own format hooks define no alias; another remote hook without one might be selected.
+    const own = (repo: string) => readHookConfig(`repos:\n  - repo: ${repo}\n    rev: v1.0.0\n    hooks:\n      - id: linear-format\n  - repo: local\n    hooks:\n      - { id: keys, name: Keys, alias: security, language: pygrep, entry: KEY }\n`).securityCoversFiles;
+    assert.equal(own('https://github.com/mdbisync/mdbisync'), true);
+    assert.equal(own('https://github.com/example/hooks'), false);
+    // A remote hook's manifest may select files.
+    assert.equal(config('repo: https://github.com/gitleaks/gitleaks\n    rev: v8.0.0', '{ id: gitleaks, alias: security }').securityCoversFiles, false);
+  });
+
   it('warns about a Gitleaks security hook that honours inline gitleaks:allow comments', () => {
     const config = (hook: string) => readHookConfig(`repos:\n  - repo: local\n    hooks:\n      - ${hook}\n`);
     const image = 'ghcr.io/gitleaks/gitleaks:v8.30.1';
@@ -123,6 +172,51 @@ repos:
       assert.equal(result.detail, '.pre-commit-config.yaml has no linear-format hook');
     }
     assert.equal(checkLinearFormatHook(readHookConfig('repos: [')).detail, '.pre-commit-config.yaml is not valid YAML');
+  });
+});
+
+describe('pre-commit hooks read from a commit', () => {
+  const fixtures: Fixture[] = [];
+  afterEach(async () => {
+    for (const fixture of fixtures.splice(0)) await fixture.cleanup();
+  });
+
+  const tracked = async (files: Record<string, string>): Promise<Git> => {
+    const fixture = await createFixture();
+    fixtures.push(fixture);
+    await fixture.seed(files);
+    const git = await fixture.clone('engine');
+    await git.run(['fetch', '--quiet', 'origin', 'main']);
+    return git;
+  };
+
+  it('reads the configuration of the commit, and none when it has no file', async () => {
+    const git = await tracked({ [PRE_COMMIT_CONFIG]: PRE_COMMIT, 'README.md': '# Notes\n' });
+    const head = await git.revParse('FETCH_HEAD');
+    assert.deepEqual(await readTrackedHookConfig(git, head), readHookConfig(PRE_COMMIT));
+    assert.deepEqual(await securityHookIds(git, head), ['no-test-secrets']);
+    const without = await tracked({ 'README.md': '# Notes\n' });
+    assert.deepEqual(await readTrackedHookConfig(without, await without.revParse('FETCH_HEAD')), { hooks: [] });
+  });
+
+  it('refuses a configuration over the limit without reading it, and the security gate stops', async () => {
+    const large = `${PRE_COMMIT}${'#'.repeat(HOOK_CONFIG_BYTES)}\n`;
+    const git = await tracked({ [PRE_COMMIT_CONFIG]: large });
+    const head = await git.revParse('FETCH_HEAD');
+    const limits: Array<number | undefined> = [];
+    const readBlob = git.readBlob.bind(git);
+    git.readBlob = async (name: string, maxBytes?: number) => {
+      limits.push(maxBytes);
+      return readBlob(name, maxBytes);
+    };
+    const config = await readTrackedHookConfig(git, head);
+    assert.deepEqual(limits, [HOOK_CONFIG_BYTES], 'read only with the cap');
+    assert.deepEqual(config.hooks, []);
+    assert.equal(config.invalid, `.pre-commit-config.yaml is larger than ${HOOK_CONFIG_BYTES} bytes`);
+    assert.equal(checkLinearFormatHook(config).code, 'linear-format-hook-required');
+    await assert.rejects(securityHookIds(git, head), { message: 'invalid security hook configuration' });
+    // At the limit the file is read as before.
+    assert.deepEqual((await readTrackedHookConfig(git, head, Buffer.byteLength(large))).hooks, readHookConfig(PRE_COMMIT).hooks);
   });
 });
 
@@ -463,6 +557,15 @@ describe('setup check', () => {
     assert.deepEqual(world.writes, []);
   });
 
+  it('accepts project-only mappings when Linear removes a team-only input', async () => {
+    const world = fakeWorld();
+    world.linear.missingDocumentField = 'DocumentCreateInput.teamId';
+    const map = mapping([{ folder: 'notes', readme: 'notes/README.md', team: 'ENG', project: 'Field notes' }]);
+    const { report, targets } = await run(world, map);
+    assert.equal(report.ok, true);
+    assert.equal(targets?.projects.get('ENG\0Field notes')?.id, 'project-api');
+  });
+
   it('names the files a title collision leaves out, without stopping the run', async () => {
     const place = { kind: 'project' as const, team: 'ENG', project: 'Field notes' };
     const leftOut = (path: string, other: string) => ({ path, oid: '0'.repeat(40), rule: 'duplicate-title' as const, title: 'guide', place, collidesWith: [other] });
@@ -635,5 +738,17 @@ describe('the sync without state', () => {
     const both = checkSyncState({ linear: 'a'.repeat(40), ids: null, uploads: null }, DEFAULT_STATE_CONFIG, { linearUntrusted: true, initialPullRequestPending: true });
     assert.equal(both?.code, 'initial-sync-required');
     assert.match(both?.message ?? '', /did not sign/);
+  });
+
+  it('with the ids ref lost, reports an untrusted linear tip before a 1.0 start-over', () => {
+    const refusal = checkSyncState({ linear: 'a'.repeat(40), ids: null, uploads: null }, DEFAULT_STATE_CONFIG, { writtenBy10: true, linearUntrusted: true });
+    assert.equal(refusal?.code, 'initial-sync-required');
+    assert.match(refusal?.message ?? '', /did not sign/);
+  });
+
+  it('refuses a state that version 1.0 wrote, before any other finding', () => {
+    const refusal = checkSyncState({ linear: 'a'.repeat(40), ids: 'b'.repeat(40), uploads: null }, DEFAULT_STATE_CONFIG, { writtenBy10: true, linearUntrusted: true });
+    assert.equal(refusal?.code, 'state-from-1-0');
+    assert.match(refusal?.message ?? '', /^refs\/mdbisync\/ids was written by mdbisync 1\.0,.* Start over: .* The sync wrote nothing\.$/);
   });
 });

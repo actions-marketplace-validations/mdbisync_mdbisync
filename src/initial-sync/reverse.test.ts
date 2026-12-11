@@ -11,13 +11,14 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fixText } from '../format/index.ts';
 import { hookRun } from '../format/test-helpers.ts';
+import { MarkdownLimitError } from '../format/markdown.ts';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { runCli } from '../cli.ts';
 import { assertWritesMatchWorld, markWorld } from '../run/test-helpers.ts';
 import { COMMANDS, INCOMPLETE_EXIT_CODE, NO_STATE_EXIT_CODE } from '../commands.ts';
 import { type RunReport } from '../run/finish.ts';
 import { FAKE_APP_IDENTITY, FAKE_APP_SLUG, type FakeDocument, type FakeWorld, GITHUB_API, LINEAR_API, UPLOADS_HOST, fakeFetch, fakeWorld, virtualCheckClock } from '../setup/test-helpers.ts';
-import { type Fixture, createFixture } from '../state/test-helpers.ts';
+import { type Fixture, createFixture, seededFixture } from '../state/test-helpers.ts';
 import { LinearClient } from '../linear/index.ts';
 import { loadMapping } from '../mapping/index.ts';
 import { resolveTargets } from '../setup/linear.ts';
@@ -31,9 +32,10 @@ import { candidateKey } from '../sync/staged.ts';
 import { FINAL_IDS_MESSAGE, PROGRESS_MESSAGE } from './confirm.ts';
 import { destinations, resolveTarget } from './uploads.ts';
 import { planInitialSync } from './plan.ts';
-import { type ReversePlan, type ReversePlanInput, PULL_REQUEST_TITLE, REVERSE_RECORD_MESSAGE, confirmLinearToGit, planLinearToGit, pullRequestBody } from './reverse.ts';
+import { type ReversePlan, type ReversePlanInput, PULL_REQUEST_TITLE, REVERSE_RECORD_MESSAGE, confirmLinearToGit, planLinearToGit, planLinearToGitFromRepository, pullRequestBody } from './reverse.ts';
 import { renderReverseConfirmed } from './summary.ts';
 import { MARKS } from '../sync/marks.ts';
+import { nestZone } from '../mapping/nesting.ts';
 
 const CANARY = 'kx-7d20b4e1';
 const PRE_COMMIT = `repos:
@@ -49,7 +51,7 @@ const TREE: Record<string, string> = {
   'eng/backend/notes.md': `# Notes\n\n${CANARY}`,
   'eng/notes/README.md': `---\nlinear-project: Field notes\n---\n\n# Field notes\n\n${CANARY}`,
   'eng/notes/plan.md': `---\nowner: platform\n---\n\n# Plan\n\nOld steps. ${CANARY}`,
-  'eng/notes/formula.md': `# Formula\n\nWater is H~2~O. ${CANARY}`,
+  'eng/notes/formula.md': `# Formula\n\nWater is wet.[^1] ${CANARY}\n\n[^1]: A note.`,
   'eng/notes/diagram.png': 'not really a picture',
   'combined/README.md': `---\nlinear-team: Docs\nlinear-project: Handbook\n---\n\n# Handbook\n\n${CANARY}`,
   'combined/Guide.md': `# Guide\n\n${CANARY}`,
@@ -79,7 +81,7 @@ const linearDocuments = (): FakeDocument[] => [
 
 const OVERWRITE = ['combined/README.md', 'eng/README.md', 'eng/notes/README.md', 'eng/notes/plan.md'];
 const UNSAFE = 'eng/notes/Q3%3A plans%3F.md';
-const CREATE = [UNSAFE, 'eng/notes/faq.md', 'eng/ops/runbook.md'];
+const CREATE = [UNSAFE, 'eng/notes/faq.md', 'eng/ops%2Frunbook.md'];
 const REMOVE = ['eng/backend/notes.md'];
 const IDS = {
   'combined/README.md': 'doc-handbook',
@@ -88,7 +90,7 @@ const IDS = {
   'eng/notes/README.md': 'doc-notes-readme',
   'eng/notes/faq.md': 'doc-faq',
   'eng/notes/plan.md': 'doc-plan',
-  'eng/ops/runbook.md': 'doc-runbook',
+  'eng/ops%2Frunbook.md': 'doc-runbook',
 };
 
 describe('initial sync from Linear to the tracked branch', () => {
@@ -98,9 +100,14 @@ describe('initial sync from Linear to the tracked branch', () => {
   const summaryFile = () => join(fixture.root, 'summary.md');
 
   beforeEach(async () => {
-    fixture = await createFixture();
-    await fixture.seed(TREE);
-    cwd = (await fixture.clone('work')).dir;
+    // The seeded remote and clone every test starts from: made once, copied for each later test.
+    fixture = await seededFixture('initial sync from Linear', async () => {
+      const seeded = await createFixture();
+      await seeded.seed(TREE);
+      await seeded.clone('work');
+      return seeded;
+    });
+    cwd = join(fixture.root, 'work');
   });
   afterEach(() => fixture.cleanup());
 
@@ -189,7 +196,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(ids['eng/notes/plan.md'], undefined);
     assert.equal(ids['eng/notes/faq.md'], undefined);
     // The other documents are imported as usual.
-    assert.match(await show('refs/heads/mdbisync/linear:eng/ops/runbook.md'), /Restart it/);
+    assert.match(await show('refs/heads/mdbisync/linear:eng/ops%2Frunbook.md'), /Restart it/);
     assert.deepEqual(linearMutations(world), []);
   });
 
@@ -201,23 +208,43 @@ describe('initial sync from Linear to the tracked branch', () => {
       'combined/README.md': '# Handbook\n',
     });
     const world = fakeWorld();
-    const titles = ['.github/x', '.GitHub/workflows/notes', 'nested/.GITHUB/page', 'ordinary'];
-    world.linear.documents.push(...titles.map((title, index) => doc(`new-${index}`, title, { projectId: 'project-api' }, 'New page.\n')));
+    const project = { projectId: 'project-api' };
+    const under = (parentDocumentId: string, document: FakeDocument): FakeDocument => ({ ...document, parentDocumentId });
+    world.linear.documents.push(
+      doc('page-lower', '.github', project, '# .github\n'),
+      under('page-lower', doc('new-x', 'x', project, 'New page.\n')),
+      doc('page-mixed', '.GitHub', project, '# .GitHub\n'),
+      under('page-mixed', doc('new-notes', 'notes', project, 'New page.\n')),
+      doc('new-slashed', 'nested/.GITHUB/page', project, 'New page.\n'),
+      doc('new-ordinary', 'ordinary', project, 'New page.\n'),
+      doc('new-alone', '.Github', project, 'New page.\n'),
+    );
+    const titles = world.linear.documents.map((document) => document.title);
     const imported = await run(world);
     assert.equal(imported.result.exitCode, 0, imported.result.stderr);
     const paths = await files('refs/heads/mdbisync/linear');
-    assert.ok(!paths.some((path) => path.split('/').some((part) => part.toLowerCase() === '.github')), paths.join(', '));
-    for (const path of ['%2Egithub/x', '%2EGitHub/workflows/notes', 'nested/%2EGITHUB/page', 'ordinary']) {
-      assert.ok(paths.includes(`${folder ? `${folder}/` : ''}${path}.md`), paths.join(', '));
+    assert.ok(!paths.some((path) => path.split('/').some((part) => part.toLowerCase() === '.github' || part.toLowerCase() === '.github.md')), paths.join(', '));
+    const inFolder = (path: string) => `${folder ? `${folder}/` : ''}${path}.md`;
+    // A `/` in a title is a character of the one name, so `.GITHUB` there is no folder.
+    // `.github`, `.GitHub` and `.Github` differ only in case: the first by order keeps its name, the others get
+    // the suffix of their ids, as any two names that differ only in case.
+    const suffix = (id: string) => `~${createHash('sha256').update(id).digest('hex').slice(0, 12)}`;
+    for (const path of ['%2Egithub/x', `%2EGitHub${suffix('page-mixed')}/notes`, 'nested%2F.GITHUB%2Fpage', 'ordinary', `%2EGithub${suffix('new-alone')}`]) {
+      assert.ok(paths.includes(inFolder(path)), paths.join(', '));
     }
+    assert.deepEqual(imported.report.linearToGit?.leftOutAtRecord, []);
     assert.deepEqual(world.linear.documents.map((document) => document.title), titles);
   });
 
   it('imports a title whose shortened segment would name the Git directory under an escaped name, beside an ordinary document', async () => {
     const world = fakeWorld();
     // HFS+ ignores U+200C, and the hash of this long segment starts with digits only: shortened, it would read as `git~9361948027816177`.
-    const title = `git${'\u200c'.repeat(37)}${'x'.repeat(80)}31/note`;
-    world.linear.documents = [...linearDocuments(), doc('doc-shortened', title, { projectId: 'project-api' }, `# Note\n\n${CANARY}`)];
+    const title = `git${'\u200c'.repeat(37)}${'x'.repeat(80)}31`;
+    world.linear.documents = [
+      ...linearDocuments(),
+      doc('doc-long', title, { projectId: 'project-api' }, `# Long\n\n${CANARY}`),
+      { ...doc('doc-shortened', 'note', { projectId: 'project-api' }, `# Note\n\n${CANARY}`), parentDocumentId: 'doc-long' },
+    ];
     const { result } = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
     const paths = await files('refs/heads/mdbisync/linear');
@@ -225,7 +252,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     const ids = await readIds();
     assert.equal(ids[`eng/notes/%67it${'\u200c'.repeat(37)}~9361948027816177/note.md`], 'doc-shortened');
     assert.equal(ids['eng/notes/faq.md'], 'doc-faq');
-    assert.equal(world.linear.documents.at(-1)?.title, title);
+    assert.equal(world.linear.documents.find((d) => d.id === 'doc-long')?.title, title);
   });
 
   /** A person merges the pull request with a merge commit. */
@@ -238,6 +265,140 @@ describe('initial sync from Linear to the tracked branch', () => {
     await fixture.remote.run(['update-ref', 'refs/heads/main', commit]);
     for (const pr of world.github.pullRequests) Object.assign(pr, { state: 'closed', merged: true });
   };
+
+  /**
+   * A person edits files on the tracked branch after the import, and the sync runs: it writes their texts to
+   * Linear and changes no title or place there, nor makes or removes a document.
+   */
+  const editInGit = async (world: FakeWorld, changes: Record<string, string>) => {
+    const places = () => world.linear.documents.map((d) => [d.id, d.title, d.parentDocumentId ?? null, d.teamId ?? null, d.projectId ?? null, d.trashed ?? false]);
+    const before = places();
+    const main = await fixture.remote.text(['rev-parse', 'refs/heads/main']);
+    const next = await commitTree(fixture.remote, { parents: [main], base: main, changes: new Map(Object.entries(changes)), message: 'Edit in git', identity: { name: 'A person', email: 'person@example.com' } });
+    await fixture.remote.run(['update-ref', 'refs/heads/main', next]);
+    const edited = await run(world, {}, 'sync');
+    assert.equal(edited.result.exitCode, 0, edited.result.stderr);
+    assert.equal(edited.report.code, null);
+    assert.deepEqual(places(), before, 'the sync changed a title or a place in Linear');
+    return edited;
+  };
+
+  const zonePath = (zone: string, path: string) => zone === '' ? path : `${zone}/${path}`;
+  const seedZone = async (zone: string, files: Record<string, string>) => {
+    const annotation = '---\nlinear-team: ENG\n---\n\n# Engineering\n';
+    const main = await fixture.remote.text(['rev-parse', 'refs/heads/main']);
+    const changes = new Map(Object.entries({
+      '.pre-commit-config.yaml': PRE_COMMIT,
+      [zonePath(zone, 'README.md')]: annotation,
+      ...Object.fromEntries(Object.entries(files).map(([path, text]) => [zonePath(zone, path), text])),
+    }));
+    const tip = await commitTree(fixture.remote, {
+      parents: [main], base: null, changes, message: 'Set up the zone',
+      identity: { name: 'A person', email: 'person@example.com' },
+    });
+    await fixture.remote.run(['update-ref', 'refs/heads/main', tip, main]);
+  };
+
+  for (const zone of ['', 'eng']) {
+    const label = zone === '' ? 'the repository root' : 'a subfolder zone';
+    const inZone = (path: string) => zonePath(zone, path);
+    const place = { teamId: 'team-eng' };
+
+    it(`round-trips leading dashes through git in ${label}`, async () => {
+      await seedZone(zone, {});
+      const world = fakeWorld();
+      const parent = doc('doc-notes', '-notes', place, '# Notes\n\nMeeting notes.\n');
+      world.linear.documents = [
+        doc('doc-readme', 'README', place, '# Engineering\n'),
+        doc('doc-draft', '-draft', place, '# Draft\n'),
+        parent,
+        { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: parent.id },
+      ];
+      const dash = zone === '' ? '%2D' : '-';
+      const draft = inZone(`${dash}draft.md`);
+      const notes = inZone(`${dash}notes/README.md`);
+      const agenda = inZone(`${dash}notes/agenda.md`);
+      const { result } = await run(world);
+      assert.equal(result.exitCode, 0, result.stderr);
+      const ids = await readIds();
+      assert.deepEqual([ids[draft], ids[notes], ids[agenda]], ['doc-draft', 'doc-notes', 'doc-agenda']);
+      await merge(world);
+      await editInGit(world, { [draft]: '# Revised draft\n', [notes]: '# Revised notes\n' });
+      assert.match(world.linear.documents.find(({ id }) => id === 'doc-draft')?.content ?? '', /Revised draft/);
+      assert.match(world.linear.documents.find(({ id }) => id === 'doc-notes')?.content ?? '', /Revised notes/);
+      const restarted = await run(world, { MDBISYNC_DIRECTION: 'git-to-linear' });
+      assert.equal(restarted.result.exitCode, 0, restarted.result.stderr);
+      assert.deepEqual(await readIds(), ids);
+    });
+
+    it(`reads leading %2D on initial sync from git in ${label}`, async () => {
+      await seedZone(zone, {
+        '%2Ddraft.md': '# Draft\n',
+        '%2Dnotes/README.md': '# Notes\n\nMeeting notes.\n',
+        '%2Dnotes/%2Dagenda.md': '# Agenda\n',
+      });
+      const world = fakeWorld();
+      const { result } = await run(world, { MDBISYNC_DIRECTION: 'git-to-linear' });
+      assert.equal(result.exitCode, 0, result.stderr);
+      const ids = await readIds();
+      const at = (path: string) => world.linear.documents.find(({ id }) => id === ids[inZone(path)]);
+      const prefix = zone === '' ? '-' : '%2D';
+      assert.deepEqual(
+        [at('%2Ddraft.md')?.title, at('%2Dnotes/README.md')?.title, at('%2Dnotes/%2Dagenda.md')?.title],
+        [`${prefix}draft`, `${prefix}notes`, '%2Dagenda'],
+      );
+      assert.equal(at('%2Dnotes/%2Dagenda.md')?.parentDocumentId, ids[inZone('%2Dnotes/README.md')]);
+    });
+  }
+
+  it('imports new children beside matched files in a tracked leading-dash root folder', async () => {
+    await seedZone('', { '-notes/agenda.md': '# Agenda\n' });
+    const world = fakeWorld();
+    const place = { teamId: 'team-eng' };
+    world.linear.documents = [
+      doc('doc-readme', 'README', place, '# Engineering\n'),
+      doc('doc-notes', '-notes', place, '# -notes\n'),
+      { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: 'doc-notes' },
+      { ...doc('doc-summary', 'summary', place, '# Summary\n'), parentDocumentId: 'doc-notes' },
+      doc('doc-brief', 'brief', place, '# Brief\n'),
+    ];
+    const { result, report } = await run(world);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.deepEqual(report.linearToGit?.created, ['-notes/summary.md', 'brief.md']);
+    const ids = await readIds();
+    assert.equal(ids['-notes/agenda.md'], 'doc-agenda');
+    assert.equal(ids['-notes/summary.md'], 'doc-summary');
+  });
+
+  for (const [label, body] of [['without a README', '# -draft\n'], ['with a README', '# Draft\n\nWorking notes.\n']] as const) {
+    it(`rebuilds lost IDs for a leading-dash root page ${label} without duplicating its subtree`, async () => {
+      await seedZone('', {});
+      const world = fakeWorld();
+      const place = { teamId: 'team-eng' };
+      world.linear.documents = [
+        doc('doc-readme', 'README', place, '# Engineering\n'),
+        doc('doc-draft', '-draft', place, body),
+        { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: 'doc-draft' },
+      ];
+      const imported = await run(world);
+      assert.equal(imported.result.exitCode, 0, imported.result.stderr);
+      await merge(world);
+      const folders = () => show('refs/mdbisync/ids:folders.json').catch(() => undefined);
+      const before = { ids: await readIds(), folders: await folders(), documents: structuredClone(world.linear.documents) };
+      assert.equal(before.ids['%2Ddraft/agenda.md'], 'doc-agenda');
+      if (label === 'with a README') assert.equal(before.ids['%2Ddraft/README.md'], 'doc-draft');
+      else assert.deepEqual(JSON.parse(before.folders ?? '{}'), { '%2Ddraft': { id: 'doc-draft' } });
+      await fixture.remote.run(['update-ref', '-d', 'refs/mdbisync/ids']);
+
+      const rebuilt = await run(world, {}, 'sync');
+      assert.equal(rebuilt.result.exitCode, 0, rebuilt.result.stderr);
+      assert.ok(rebuilt.report.capture?.rebuiltIds);
+      assert.deepEqual(await readIds(), before.ids);
+      assert.equal(await folders(), before.folders);
+      assert.deepEqual(world.linear.documents, before.documents);
+      assert.equal(await fixture.remote.text(['diff', '--name-status', 'refs/heads/main', 'refs/mdbisync/linear']), '');
+    });
+  }
 
   it('L1R-01: a dry run lists the files to overwrite, create and remove, and writes nothing', async () => {
     const world = fakeWorld();
@@ -257,11 +418,11 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(report.linearToGit, null);
 
     assert.match(summary, /dry run/);
-    assert.match(summary, /^\| eng\/backend\/notes\.md \|$/m);
-    assert.match(summary, /^\| eng\/ops\/runbook\.md \| team "ENG" \| doc-runbook \|$/m);
+    assert.match(summary, /^\| `eng\/backend\/notes\.md` \|$/m);
+    assert.match(summary, /^\| `eng\/ops%2Frunbook\.md` \| `team "ENG"` \| `doc-runbook` \|$/m);
     assert.deepEqual(await refs(), before);
     assert.deepEqual(world.writes, []);
-    assert.deepEqual(world.github.pullRequests, []);
+    assert.deepEqual(world.github.pullRequests.filter((pr) => pr.head !== 'mdbisync/format-problems'), []);
   });
 
   it('names the App as author and committer of every commit it makes, given the App slug', async () => {
@@ -308,7 +469,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     const head = 'refs/mdbisync/linear';
     assert.equal(await show(`${head}:eng/notes/plan.md`), `---\nowner: platform\n---\n\n# Plan\n\nNew steps. ${CANARY}`);
     assert.equal(await show(`${head}:eng/README.md`), `---\nlinear-team: ENG\n---\n\n# Engineering\n\nThe team's home. ${CANARY}`);
-    assert.equal(await show(`${head}:eng/ops/runbook.md`), `# Runbook\n\nRestart it. ${CANARY}`);
+    assert.equal(await show(`${head}:eng/ops%2Frunbook.md`), `# Runbook\n\nRestart it. ${CANARY}`);
     assert.equal(await show(`${head}:eng/notes/faq.md`), `# FAQ\n\n${CANARY}`);
     for (const kept of ['README.md', 'eng/notes/formula.md', 'combined/Guide.md', 'combined/guide.md', 'eng/notes/diagram.png']) {
       assert.equal(await show(`${head}:${kept}`), (TREE[kept] as string).replace(/\n$/, ''), kept);
@@ -323,6 +484,77 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(await show('refs/mdbisync/uploads:uploads.json'), '{}');
     assert.deepEqual(report.linearToGit?.removed, REMOVE);
     assert.equal(report.writtenCount, 0);
+  });
+
+  it('a rerun after a folder page recorded without a text gained one moves its id from folders.json to the README', async () => {
+    const world = fakeWorld();
+    const backend = doc('doc-backend', 'backend', { teamId: 'team-eng' }, '# backend\n');
+    const notes = { ...doc('doc-backend-notes', 'notes', { teamId: 'team-eng' }, `# Notes\n\n${CANARY}`), parentDocumentId: 'doc-backend' };
+    world.linear.documents = [...linearDocuments(), backend, notes];
+    assert.equal((await run(world)).result.exitCode, 0);
+    assert.equal((JSON.parse(await show('refs/mdbisync/ids:folders.json')) as Record<string, { id: string }>)['eng/backend']?.id, 'doc-backend');
+    // Someone writes text into the page before the pull request merges, and the import runs again.
+    backend.content = `# Backend\n\nWhat the backend notes cover. ${CANARY}`;
+    backend.updatedAt = new Date(Date.UTC(2026, 0, 2)).toISOString();
+    const again = await run(world);
+    assert.equal(again.result.exitCode, 0, again.result.stderr);
+    assert.equal((await readIds())['eng/backend/README.md'], 'doc-backend');
+    const folders = JSON.parse(await show('refs/mdbisync/ids:folders.json').catch(() => '{}')) as Record<string, { id: string }>;
+    assert.equal(folders['eng/backend'], undefined);
+  });
+
+  for (const authored of [true, false]) {
+    it(authored ? 'imports the text of a folder\'s page as the folder\'s README' : 'keeps a folder\'s page that holds only its heading as the folder\'s page, without a file', async () => {
+      const world = fakeWorld();
+      const backend = doc('doc-backend', 'backend', { teamId: 'team-eng' }, authored ? `# Backend\n\nWhat the backend notes cover. ${CANARY}` : '# backend\n');
+      const notes = { ...doc('doc-backend-notes', 'notes', { teamId: 'team-eng' }, `# Notes\n\n${CANARY}`), parentDocumentId: 'doc-backend' };
+      world.linear.documents = [...linearDocuments(), backend, notes];
+      const { result } = await run(world);
+      assert.equal(result.exitCode, 0, result.stderr);
+      const head = 'refs/mdbisync/linear';
+      const ids = await readIds();
+      assert.equal(ids['eng/backend/notes.md'], 'doc-backend-notes');
+      const folders = JSON.parse(await show('refs/mdbisync/ids:folders.json').catch(() => '{}')) as Record<string, { id: string }>;
+      if (authored) {
+        assert.equal(await show(`${head}:eng/backend/README.md`), `# Backend\n\nWhat the backend notes cover. ${CANARY}`);
+        assert.equal(ids['eng/backend/README.md'], 'doc-backend');
+        assert.equal(folders['eng/backend'], undefined);
+      } else {
+        assert.ok(!(await files(head)).includes('eng/backend/README.md'));
+        assert.equal(folders['eng/backend']?.id, 'doc-backend');
+      }
+    });
+  }
+
+  it('imports new pages with pages where the sync keeps them: after the merge, the sync moves nothing and writes nothing', async () => {
+    const world = fakeWorld();
+    const parent = doc('doc-q', 'Q1/Q2', { teamId: 'team-eng' }, `# Q1/Q2\n\nThe quarter. ${CANARY}`);
+    const page = { ...doc('doc-q-setup', 'Setup', { teamId: 'team-eng' }, `# Setup\n\n${CANARY}`), parentDocumentId: 'doc-q' };
+    const readme = { ...doc('doc-q-readme', 'README', { teamId: 'team-eng' }, `# README\n\n${CANARY}`), parentDocumentId: 'doc-q' };
+    const heading = doc('doc-h', 'plans', { teamId: 'team-eng' }, '# plans\n');
+    const under = { ...doc('doc-h-next', 'next', { teamId: 'team-eng' }, `# Next\n\n${CANARY}`), parentDocumentId: 'doc-h' };
+    world.linear.documents = [...linearDocuments(), parent, page, readme, heading, under];
+    const { result } = await run(world);
+    assert.equal(result.exitCode, 0, result.stderr);
+    const ids = await readIds();
+    const readmePath = Object.entries(ids).find(([, id]) => id === 'doc-q-readme')?.[0];
+    assert.deepEqual([ids['eng/Q1%2FQ2/README.md'], ids['eng/Q1%2FQ2/Setup.md'], ids['eng/plans/next.md']], ['doc-q', 'doc-q-setup', 'doc-h-next']);
+    assert.match(readmePath ?? '', /^eng\/Q1%2FQ2\/README~[0-9a-f]{12}\.md$/);
+    const folders = JSON.parse(await show('refs/mdbisync/ids:folders.json')) as Record<string, { id: string }>;
+    assert.equal(folders['eng/plans']?.id, 'doc-h');
+    await merge(world);
+
+    const mutationsBefore = linearMutations(world).length;
+    const after = await run(world, {}, 'sync');
+    assert.equal(after.result.exitCode, 0, after.result.stderr);
+    assert.equal(after.report.writtenCount, 0);
+    assert.equal(linearMutations(world).length, mutationsBefore, 'the sync wrote to Linear after the merge');
+    assert.equal(await fixture.remote.text(['diff', '--name-status', 'refs/heads/main', 'refs/mdbisync/linear']), '');
+    assert.deepEqual(await readIds(), ids);
+
+    await editInGit(world, { 'eng/Q1%2FQ2/README.md': `# Q1/Q2\n\nEdited in git. ${CANARY}`, 'eng/Q1%2FQ2/Setup.md': `# Setup\n\nEdited in git. ${CANARY}` });
+    assert.equal(world.linear.documents.find((d) => d.id === 'doc-q')?.content, `# Q1/Q2\n\nEdited in git. ${CANARY}`);
+    assert.equal(world.linear.documents.find((d) => d.id === 'doc-q-setup')?.content, `# Setup\n\nEdited in git. ${CANARY}`);
   });
 
   it('L1R-02: the sync refuses to run, writing nothing, until a person merges the pull request', async () => {
@@ -361,7 +593,52 @@ describe('initial sync from Linear to the tracked branch', () => {
     // path included (L1R-05): the capture finds its file, and no sync pull request opens.
     assert.equal(await fixture.remote.text(['diff', '--name-status', 'refs/heads/main', 'refs/mdbisync/linear']), '');
     assert.equal(after.report.pullRequest?.pullRequest?.opened ?? false, false);
-    assert.equal(world.github.pullRequests.length, 1);
+    assert.equal(world.github.pullRequests.filter((pr) => pr.head !== 'mdbisync/format-problems').length, 1);
+
+    // An edit in git to the files whose titles a path cannot hold changes their texts in Linear, never their titles or places.
+    await editInGit(world, { 'eng/ops%2Frunbook.md': `# Runbook\n\nEdited in git. ${CANARY}`, [UNSAFE]: `# Q3\n\nEdited in git. ${CANARY}` });
+    assert.equal(world.linear.documents.find((d) => d.id === 'doc-runbook')?.content, `# Runbook\n\nEdited in git. ${CANARY}`);
+    assert.equal(world.linear.documents.find((d) => d.id === 'doc-unsafe')?.content, `# Q3\n\nEdited in git. ${CANARY}`);
+  });
+
+  it('the sync stops on a state version 1.0 wrote, and an initial sync starts over', async () => {
+    const world = fakeWorld();
+    world.linear.documents = linearDocuments();
+    assert.equal((await run(world)).result.exitCode, 0);
+    await merge(world);
+    // Version 1.0 wrote its ids commits without the format file.
+    const ids = await fixture.remote.text(['rev-parse', 'refs/mdbisync/ids']);
+    assert.match(await show(`${ids}:format.json`), /"version": 2/);
+    const old = await commitTree(fixture.remote, { parents: [ids], base: ids, changes: new Map([['format.json', null]]), message: 'Record ids', identity: { name: 'mdbisync', email: 'mdbisync@example.com' } });
+    await fixture.remote.run(['update-ref', 'refs/mdbisync/ids', old]);
+    const before = await refs();
+    const writes = world.writes.length;
+    const documents = structuredClone(world.linear.documents);
+
+    const refused = await run(world, {}, 'sync');
+    assert.equal(refused.result.exitCode, NO_STATE_EXIT_CODE, refused.result.stderr);
+    assert.equal(refused.report.code, 'state-from-1-0');
+    assert.match(refused.result.stderr, /state-from-1-0/);
+    assert.deepEqual(await refs(), before);
+    assert.equal(world.writes.length, writes);
+    assert.deepEqual(world.linear.documents, documents);
+
+    // With the ids ref lost, the linear commit tells: version 1.0 wrote no format trailer.
+    const linear = await fixture.remote.text(['rev-parse', 'refs/mdbisync/linear']);
+    assert.match(await fixture.remote.text(['log', '-1', '--format=%B', linear]), /^Sync-format: 2$/m);
+    const oldLinear = await commitTree(fixture.remote, { parents: [linear], base: linear, changes: new Map(), message: "Sync: Linear's state", identity: { name: 'mdbisync', email: 'mdbisync@example.com' }, skipIfUnchanged: false });
+    await fixture.remote.run(['update-ref', 'refs/mdbisync/linear', oldLinear]);
+    await fixture.remote.run(['update-ref', '-d', 'refs/mdbisync/ids']);
+    const lost = await run(world, {}, 'sync');
+    assert.equal(lost.result.exitCode, NO_STATE_EXIT_CODE, lost.result.stderr);
+    assert.equal(lost.report.code, 'state-from-1-0');
+    assert.match(lost.result.stderr, /refs\/mdbisync\/linear was written by mdbisync 1\.0/);
+    assert.equal(world.writes.length, writes);
+
+    // An initial sync is not refused: it records the state anew, in this version's format.
+    const again = await run(world);
+    assert.equal(again.result.exitCode, 0, again.result.stderr);
+    assert.match(await show('refs/mdbisync/ids:format.json'), /"version": 2/);
   });
 
   for (const deleted of [false, true]) {
@@ -395,11 +672,15 @@ describe('initial sync from Linear to the tracked branch', () => {
         assert.equal(after.report.writtenCount, 0, `${pass} sync wrote documents`);
         assert.equal(linearMutations(world).length, mutations, `${pass} sync wrote to Linear`);
         assert.deepEqual(world.linear.documents, documents, `${pass} sync changed Linear`);
-        assert.deepEqual(await refs(), before, `${pass} sync moved a ref`);
-        assert.equal(world.github.pullRequests.length, 1, `${pass} sync opened a pull request`);
+        // The tree's left-out file has its format problems pull request, opened by the first pass.
+        const synced = (all: Record<string, string>) => Object.fromEntries(Object.entries(all).filter(([ref]) => ref !== 'refs/heads/mdbisync/format-problems'));
+        assert.deepEqual(synced(await refs()), synced(before), `${pass} sync moved a ref`);
+        assert.equal(world.github.pullRequests.filter((pr) => pr.head !== 'mdbisync/format-problems').length, 1, `${pass} sync opened a pull request`);
       }
       assert.equal(await show('refs/heads/main:combined/README.md'), TREE['combined/README.md']);
       assert.ok(!world.linear.documents.some((d) => d.projectId === 'project-handbook'), 'a document was created for the kept README');
+      await editInGit(world, { 'eng/ops%2Frunbook.md': `# Runbook\n\nEdited in git. ${CANARY}` });
+      assert.equal(world.linear.documents.find((d) => d.id === 'doc-runbook')?.content, `# Runbook\n\nEdited in git. ${CANARY}`);
 
       // The tip stays the merge base: edits in git after the quiet runs reach Linear, the kept README's new body too.
       const main = await fixture.remote.text(['rev-parse', 'refs/heads/main']);
@@ -508,17 +789,17 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.deepEqual(report.linearToGit?.leftOutAtRecord, []);
     const head = 'refs/mdbisync/linear';
     // Next to the document, named by content hash, linked relatively; a file the tracked text links is linked, not copied.
-    assert.equal(await show(`${head}:eng/ops/runbook.md`), `# Runbook\n\n![Shot](assets/${sha(shot)}.png)\n\nRead [the spec](<assets/${sha(spec)}.pdf#page=2>).`);
+    assert.equal(await show(`${head}:eng/ops%2Frunbook.md`), `# Runbook\n\n![Shot](assets/${sha(shot)}.png)\n\nRead [the spec](<assets/${sha(spec)}.pdf#page=2>).`);
     assert.equal(await show(`${head}:eng/notes/plan.md`), `---\nowner: platform\n---\n\n# Plan\n\n![Diagram](diagram.png)`);
     const tree = await files(head);
-    assert.deepEqual(tree.filter((path) => /\.(png|pdf)$/.test(path)), [`eng/notes/diagram.png`, `eng/ops/assets/${sha(shot)}.png`, `eng/ops/assets/${sha(spec)}.pdf`].sort());
+    assert.deepEqual(tree.filter((path) => /\.(png|pdf)$/.test(path)), [`eng/notes/diagram.png`, `eng/assets/${sha(shot)}.png`, `eng/assets/${sha(spec)}.pdf`].sort());
     // `.gitattributes` routes PNG files to LFS: a pointer in git, the object in the remote's LFS store. The PDF is a plain file.
-    const pointer = await show(`${head}:eng/ops/assets/${sha(shot)}.png`);
+    const pointer = await show(`${head}:eng/assets/${sha(shot)}.png`);
     assert.equal(pointer, `version https://git-lfs.github.com/spec/v1\noid sha256:${sha(shot)}\nsize ${shot.length}`);
     const remoteDir = await fixture.remote.text(['rev-parse', '--absolute-git-dir']);
     assert.deepEqual(await readFile(join(remoteDir, 'lfs', 'objects', sha(shot).slice(0, 2), sha(shot).slice(2, 4), sha(shot))), shot);
     await assert.rejects(readdir(join(await named.remote.text(['rev-parse', '--absolute-git-dir']), 'lfs')), { code: 'ENOENT' });
-    assert.deepEqual((await fixture.remote.run(['show', `${head}:eng/ops/assets/${sha(spec)}.pdf`])).stdout, spec);
+    assert.deepEqual((await fixture.remote.run(['show', `${head}:eng/assets/${sha(spec)}.pdf`])).stdout, spec);
     // The upload cache maps each file's hash to its Linear URL.
     const uploads = JSON.parse(await show('refs/mdbisync/uploads:uploads.json')) as Record<string, string>;
     assert.equal(uploads[sha(shot)], shotUrl);
@@ -534,6 +815,12 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.deepEqual(world.writes.slice(writes).filter((write) => !write.startsWith('GET ') && !write.includes('/pulls')), []);
     assert.equal(world.linear.uploads.length, 3, 'a file was uploaded again');
     assert.equal(world.linear.documents.find((d) => d.id === 'doc-runbook')?.content, contents['doc-runbook']);
+
+    // An edit in git to the file whose title holds `/` keeps its pictures, its title and its place.
+    await editInGit(world, { 'eng/ops%2Frunbook.md': `# Runbook\n\n![Shot](assets/${sha(shot)}.png)\n\nRead [the spec](<assets/${sha(spec)}.pdf#page=2>).\n\nEdited in git.\n` });
+    const runbook = world.linear.documents.find((d) => d.id === 'doc-runbook')?.content ?? '';
+    assert.ok(runbook.includes('Edited in git.') && runbook.includes(shotUrl), runbook);
+    assert.equal(world.linear.uploads.length, 3, 'a file was uploaded again');
   });
 
   it('keeps the tracked spelling of links to embedded files on a first run, so a replacement after abandoning it reuses the same record', async () => {
@@ -623,7 +910,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(await show('refs/mdbisync/linear:eng/notes/plan.md'), `---\nowner: platform\n---\n\n# Plan\n\nSee [the notes](<./README.md#top>). ${CANARY}`);
     assert.equal(
       await show('refs/mdbisync/linear:eng/notes/faq.md'),
-      `# FAQ\n\nRead [the plan](<plan.md#steps>) and [the runbook](<../ops/runbook.md>). Elsewhere: [a stranger](<${url('doc-unknown')}>).`,
+      `# FAQ\n\nRead [the plan](<plan.md#steps>) and [the runbook](<../ops%252Frunbook.md>). Elsewhere: [a stranger](<${url('doc-unknown')}>).`,
     );
   });
 
@@ -648,7 +935,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     const { result, report } = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
     assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{ path: 'eng/notes/faq.md', rule: 'front-matter-boundary' }]);
-    assert.equal(await show('refs/mdbisync/linear:eng/ops/runbook.md'), `# Runbook\n\nSee [the FAQ](<${url('doc-faq')}>).`);
+    assert.equal(await show('refs/mdbisync/linear:eng/ops%2Frunbook.md'), `# Runbook\n\nSee [the FAQ](<${url('doc-faq')}>).`);
   });
 
   it('writes each document in the form the linear-format hook leaves unchanged', async () => {
@@ -694,8 +981,8 @@ describe('initial sync from Linear to the tracked branch', () => {
     world.linear.documents = linearDocuments().map((d) => d.id === 'doc-runbook' ? {...d, content: body} : d);
     const {result, report} = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops/runbook.md', rule:'attachment-budget'}]);
-    assert.ok(!(await files('refs/mdbisync/linear')).includes('eng/ops/runbook.md'));
+    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops%2Frunbook.md', rule:'attachment-budget'}]);
+    assert.ok(!(await files('refs/mdbisync/linear')).includes('eng/ops%2Frunbook.md'));
     assert.equal(world.linear.comments.size, 0);
     assert.equal(world.linear.uploads.length, 0);
   });
@@ -706,9 +993,9 @@ describe('initial sync from Linear to the tracked branch', () => {
     world.linear.documents = linearDocuments().map((doc) => doc.id === 'doc-runbook' ? {...doc, content: references} : doc);
     const {result, report} = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops/runbook.md', rule:'image-repair-budget'}]);
+    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops%2Frunbook.md', rule:'image-repair-budget'}]);
     const tree = await files('refs/mdbisync/linear');
-    assert.ok(!tree.includes('eng/ops/runbook.md'));
+    assert.ok(!tree.includes('eng/ops%2Frunbook.md'));
     assert.ok(tree.includes('eng/notes/faq.md'));
     assert.equal(world.linear.comments.size, 0);
   });
@@ -719,9 +1006,9 @@ describe('initial sync from Linear to the tracked branch', () => {
     world.linear.documents = linearDocuments().map((doc) => doc.id === 'doc-runbook' ? {...doc, content: 'Parent\n*\n  [Site](https://example.com/a)\n\n    ![x](secret.png)\n'} : doc);
     const {result, report} = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops/runbook.md', rule:'image-blocked'}]);
+    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops%2Frunbook.md', rule:'image-blocked'}]);
     const tree = await files('refs/mdbisync/linear');
-    assert.ok(!tree.includes('eng/ops/runbook.md'));
+    assert.ok(!tree.includes('eng/ops%2Frunbook.md'));
     assert.ok(tree.includes('eng/notes/faq.md'));
   });
 
@@ -733,9 +1020,9 @@ describe('initial sync from Linear to the tracked branch', () => {
     world.linear.documents = linearDocuments().map((d) => d.id === 'doc-runbook' ? {...d, content:`# Runbook\n\n[Notes](${attachment}).\n`} : d);
     const { result, report } = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops/runbook.md', rule:'image-blocked'}]);
+    assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{path:'eng/ops%2Frunbook.md', rule:'image-blocked'}]);
     const tree = await files('refs/mdbisync/linear');
-    assert.ok(!tree.includes('eng/ops/runbook.md'));
+    assert.ok(!tree.includes('eng/ops%2Frunbook.md'));
     assert.ok(!tree.includes('eng/backend/notes.md'));
     assert.ok(!tree.some((path) => path.endsWith('.txt')));
   });
@@ -751,7 +1038,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.ok(report.linearToGit?.leftOutAtRecord.some((entry) => entry.path === 'eng/notes/faq.md'), JSON.stringify(report.linearToGit?.leftOutAtRecord));
     assert.ok(!(await files('refs/mdbisync/linear')).includes('eng/notes/faq.md'));
     // A later build rewrote the runbook's link; the record holds that text, not the first build's.
-    assert.equal(await show('refs/mdbisync/linear:eng/ops/runbook.md'), `# Runbook\n\nSee [the FAQ](<${url('doc-faq')}>).`);
+    assert.equal(await show('refs/mdbisync/linear:eng/ops%2Frunbook.md'), `# Runbook\n\nSee [the FAQ](<${url('doc-faq')}>).`);
   });
 
   it('a dead upload keeps the tracked file, which stays its document', async () => {
@@ -945,6 +1232,8 @@ describe('initial sync from Linear to the tracked branch', () => {
       doc('doc-trail', 'trailing. ', project, `# Trailing\n\n${CANARY}`),
       doc('doc-slash', 'guides/setup: v2', project, `# Setup\n\n${CANARY}`),
       doc('doc-root', '/rooted', project, `# Rooted\n\n${CANARY}`),
+      doc('doc-double', 'a//b', project, `# Double\n\n${CANARY}`),
+      doc('doc-end', 'a/', project, `# End\n\n${CANARY}`),
     ];
     world.linear.documents = [...linearDocuments(), ...unsafe];
     const titles = structuredClone(world.linear.documents.map((d) => [d.id, d.title]));
@@ -953,8 +1242,11 @@ describe('initial sync from Linear to the tracked branch', () => {
       'doc-star': 'eng/notes/a%2Ab%3F.md',
       'doc-lead': 'eng/notes/  indented.md',
       'doc-trail': 'eng/notes/trailing%2E%20.md',
-      'doc-slash': 'eng/notes/guides/setup%3A v2.md',
-      'doc-root': 'eng/notes/%00/rooted.md',
+      // A `/` is a character of the title: no folder, and no `%00` for an empty name.
+      'doc-slash': 'eng/notes/guides%2Fsetup%3A v2.md',
+      'doc-root': 'eng/notes/%2Frooted.md',
+      'doc-double': 'eng/notes/a%2F%2Fb.md',
+      'doc-end': 'eng/notes/a%2F.md',
     };
 
     const dry = await run(world, { MDBISYNC_CONFIRM: '' });
@@ -979,7 +1271,12 @@ describe('initial sync from Linear to the tracked branch', () => {
     const again = await run(world);
     assert.equal(again.result.exitCode, 0, again.result.stderr);
     assert.equal(again.report.linearToGit?.pullRequest, null);
-    assert.equal(world.github.pullRequests.length, 1);
+    assert.equal(world.github.pullRequests.filter((pr) => pr.head !== 'mdbisync/format-problems').length, 1);
+    assert.ok(!world.linear.documents.some((d) => d.title === '' || d.title === '%00'), 'a page was made for an empty name');
+    // An edit in git reaches the documents' texts and nothing else.
+    const changes = Object.fromEntries(Object.entries(expected).map(([id, path]) => [path, `# Edited ${id}\n\n${CANARY}`]));
+    await editInGit(world, changes);
+    for (const id of Object.keys(expected)) assert.equal(world.linear.documents.find((d) => d.id === id)?.content, `# Edited ${id}\n\n${CANARY}`, id);
   });
 
   it('runs again with nothing changed: refs stay, no second pull request', async () => {
@@ -1013,11 +1310,13 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(stopped.report.code, 'stopped');
     assert.equal(stopped.report.stoppedEarly, true);
     assert.deepEqual(Object.keys(await readIds()), ['combined/README.md', 'eng/README.md']);
-    assert.equal(await fixture.remote.text(['show', '-s', '--format=%s', 'refs/mdbisync/ids']), PROGRESS_MESSAGE);
+    const progress = await fixture.remote.text(['show', '-s', '--format=%B', 'refs/mdbisync/ids']);
+    assert.equal(progress.split('\n')[0], PROGRESS_MESSAGE);
+    assert.match(progress, /^Direction: linear-to-git$/m);
     const afterStop = await refs();
     assert.equal(afterStop['refs/mdbisync/linear'], undefined);
     assert.equal(afterStop['refs/heads/mdbisync/linear'], undefined);
-    assert.deepEqual(world.github.pullRequests, []);
+    assert.deepEqual(world.github.pullRequests.filter((pr) => pr.head !== 'mdbisync/format-problems'), []);
     assert.match(stopped.summary, /Run initial sync again with the same inputs/);
 
     // The sync does not run on half a map.
@@ -1027,7 +1326,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(resumed.result.exitCode, 0, resumed.result.stderr);
     assert.equal(resumed.report.resumed, true);
     assert.deepEqual(resumed.report.linearToGit?.skippedCompleted, ['combined/README.md', 'eng/README.md']);
-    assert.deepEqual([...(resumed.report.linearToGit?.overwritten ?? []), ...(resumed.report.linearToGit?.created ?? [])].sort(), [UNSAFE, 'eng/notes/README.md', 'eng/notes/faq.md', 'eng/notes/plan.md', 'eng/ops/runbook.md']);
+    assert.deepEqual([...(resumed.report.linearToGit?.overwritten ?? []), ...(resumed.report.linearToGit?.created ?? [])].sort(), [UNSAFE, 'eng/notes/README.md', 'eng/notes/faq.md', 'eng/notes/plan.md', 'eng/ops%2Frunbook.md']);
     assert.deepEqual(await readIds(), IDS);
     assert.equal(world.github.pullRequests.length, 1);
     // No duplicate files: exactly one file per document.
@@ -1053,12 +1352,12 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(world.github.pullRequests.length, 1);
   });
 
-  it('a title that lands in another annotated folder is filed in its own folder under a suffixed name', async () => {
+  it('a title that reads like a path into another annotated folder is a file of its own folder', async () => {
     const world = fakeWorld();
     // A team document titled like a path into the project folder `eng/notes`.
     world.linear.documents = [...linearDocuments(), doc('doc-stray', 'notes/stray', { teamId: 'team-eng' }, `# Stray\n\n${CANARY}`)];
-    // Its slash is encoded and the id suffix added, so the file stays in the team folder; the dry run says so too.
-    const stray = `eng/notes%2Fstray~${createHash('sha256').update('doc-stray').digest('hex').slice(0, 12)}.md`;
+    // Its slash is a character of its one name, so the file stays in the team folder; the dry run says so too.
+    const stray = 'eng/notes%2Fstray.md';
     const dry = await run(world, { MDBISYNC_CONFIRM: '' });
     assert.ok((dry.report.summary?.plan.create ?? []).includes(stray));
     assert.ok(!(dry.report.summary?.plan.create ?? []).includes('eng/notes/stray.md'));
@@ -1077,6 +1376,8 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(after.result.exitCode, 0, after.result.stderr);
     assert.equal(linearMutations(world).length, mutations);
     assert.equal(world.linear.documents.find((d) => d.id === 'doc-stray')?.title, 'notes/stray');
+    await editInGit(world, { [stray]: `# Stray\n\nEdited in git. ${CANARY}` });
+    assert.equal(world.linear.documents.find((d) => d.id === 'doc-stray')?.content, `# Stray\n\nEdited in git. ${CANARY}`);
   });
 
   it('keeps a folder annotation that has no document, and recovers after the state is lost', async () => {
@@ -1099,7 +1400,8 @@ describe('initial sync from Linear to the tracked branch', () => {
     world.linear.documents = [
       ...linearDocuments(),
       doc('doc-fenced', 'fenced', { projectId: 'project-api' }, `---\nlinear-team: DOCS\n---\nLooks like metadata. ${CANARY}`),
-      doc('doc-sub-readme', 'sub/README', { teamId: 'team-eng' }, `---\nlinear-project: Handbook\n---\n${CANARY}`),
+      doc('doc-sub', 'sub', { teamId: 'team-eng' }, `---\nlinear-project: Handbook\n---\n${CANARY}`),
+      { ...doc('doc-sub-page', 'page', { teamId: 'team-eng' }, `# Page\n\n${CANARY}`), parentDocumentId: 'doc-sub' },
     ];
     await fixture.seed({ 'eng/notes/README.md': '---\nlinear-project: Field notes\n---' });
     const { result, report } = await run(world);
@@ -1114,13 +1416,19 @@ describe('initial sync from Linear to the tracked branch', () => {
     // The annotation-only README ended at its fence: the body starts on the next line.
     assert.equal(await show('refs/mdbisync/linear:eng/notes/README.md'), `---\nlinear-project: Field notes\n---\n# Field notes\n\n${CANARY}`);
     // The description counts only the files the pull request carries.
-    assert.match(world.github.pullRequests[0]?.body ?? '', /- 3 files are new/);
+    // The page under the left-out README is new with its folder.
+    assert.ok(tree.includes('eng/sub/page.md'));
+    assert.match(world.github.pullRequests[0]?.body ?? '', /- 4 files are new/);
   });
 
   it('keeps an existing file and its document id when the document reads as front matter', async () => {
     const world = fakeWorld();
     // The tracked file has no front matter, so the document's fence would become one.
-    world.linear.documents = [...linearDocuments(), doc('doc-notes', 'backend/notes', { teamId: 'team-eng' }, `---\nstatus: draft\n---\nNotes. ${CANARY}`)];
+    world.linear.documents = [
+      ...linearDocuments(),
+      doc('doc-backend', 'backend', { teamId: 'team-eng' }, '# backend\n'),
+      { ...doc('doc-notes', 'notes', { teamId: 'team-eng' }, `---\nstatus: draft\n---\nNotes. ${CANARY}`), parentDocumentId: 'doc-backend' },
+    ];
     const { result, report } = await run(world);
     assert.equal(result.exitCode, 0, result.stderr);
     assert.deepEqual(report.linearToGit?.leftOutAtRecord, [{ path: 'eng/backend/notes.md', rule: 'front-matter-boundary' }]);
@@ -1324,7 +1632,7 @@ describe('initial sync from Linear to the tracked branch', () => {
     assert.equal(result.exitCode, 0, result.stderr);
     assert.equal(report.linearToGit?.record?.changesTracked, false);
     assert.equal(report.linearToGit?.pullRequest, null);
-    assert.deepEqual(world.github.pullRequests, []);
+    assert.deepEqual(world.github.pullRequests.filter((pr) => pr.head !== 'mdbisync/format-problems'), []);
     assert.equal((await refs())['refs/heads/mdbisync/linear'], undefined);
     assert.match(summary, /no pull request is needed/);
 
@@ -1409,7 +1717,7 @@ describe('planning an initial sync from Linear', () => {
     content: '',
     documentContentId: null,
     projectId: 'project-api',
-    teamId: null,
+    teamId: null, parentId: null as string | null,
     trashed: false,
     archivedAt: null,
     createdAt,
@@ -1420,7 +1728,8 @@ describe('planning an initial sync from Linear', () => {
       annotations: [{ folder: 'notes', readme: 'notes/README.md', team: 'ENG', project: 'Field notes' }],
       zones: new Map([['notes', { team: 'ENG', project: 'Field notes', teamFolder: 'notes', projectFolder: 'notes' }]]) as never,
       problems: [],
-      documents: Object.keys(files).map((path) => ({ path, oid: path, title: path.slice('notes/'.length, -3), place })),
+      documents: Object.keys(files).map((path) => ({ path, oid: path, title: path.slice('notes/'.length, -3), place, nesting: { parent: null, title: path.slice('notes/'.length, -3) } })),
+      nesting: new Map(),
       unsynced: [],
       leftOut: [],
       files: new Set(['notes/README.md', ...Object.keys(files)]),
@@ -1428,6 +1737,213 @@ describe('planning an initial sync from Linear', () => {
     texts: new Map(Object.entries(files)),
     places: [{ place, documents }],
     treePaths: new Set(['notes/README.md', ...Object.keys(files)]),
+  });
+
+  it('keeps the name beside a page\'s folder for that page: an older document of the same title takes another', () => {
+    const leaf = listed('leaf', 'guides', '2026-01-01T00:00:00Z');
+    const parent = listed('guides', 'guides', '2026-01-02T00:00:00Z');
+    const child = { ...listed('setup', 'Setup', '2026-01-03T00:00:00Z'), parentId: 'guides' };
+    const plan = planLinearToGit(input([leaf, parent, child]));
+    const paths = new Map(plan.create.map((entry) => [entry.documentId, entry.path]));
+    assert.equal(paths.get('guides'), 'notes/guides/README.md');
+    assert.equal(paths.get('setup'), 'notes/guides/Setup.md');
+    assert.equal(paths.get('leaf'), `notes/guides~${suffix('leaf')}.md`);
+  });
+
+  it('puts each page in its own parent\'s folder when two parents share a title', () => {
+    const first = listed('first', 'guides', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guides', '2026-01-02T00:00:00Z');
+    const setup = { ...listed('setup', 'Setup', '2026-01-03T00:00:00Z'), parentId: 'first' };
+    const other = { ...listed('other', 'Other', '2026-01-04T00:00:00Z'), parentId: 'second' };
+    const plan = planLinearToGit(input([first, second, setup, other]));
+    const paths = new Map(plan.create.map((entry) => [entry.documentId, entry.path]));
+    const folder = `notes/guides~${suffix('second')}`;
+    assert.equal(paths.get('first'), 'notes/guides/README.md');
+    assert.equal(paths.get('setup'), 'notes/guides/Setup.md');
+    assert.equal(paths.get('second'), `${folder}/README.md`);
+    assert.equal(paths.get('other'), `${folder}/Other.md`);
+  });
+
+  /** The input of a zone whose git files nest, as the mapping reads them. */
+  const nested = (documents: ReturnType<typeof listed>[], files: Record<string, string>, extra: string[] = []): ReversePlanInput => {
+    const base = input(documents, files);
+    const zone = nestZone(Object.keys(files).map((path) => path.slice('notes/'.length)));
+    const mapped = [...zone.documents].map(([relative, nesting]) => ({ path: `notes/${relative}`, oid: relative, title: nesting.title, place, nesting }));
+    return { ...base, mapping: { ...base.mapping, documents: mapped, nesting: new Map([['notes', zone]]) }, treePaths: new Set([...base.treePaths, ...extra]) };
+  };
+
+  it('overwrites a page\'s file only in its own parent\'s folder when two parents share a title', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    // The child of the newer parent is the older child: it is the first a title match would take.
+    const secondChild = { ...listed('second-child', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const firstChild = { ...listed('first-child', 'child', '2026-01-04T00:00:00Z'), parentId: 'first' };
+    const plan = planLinearToGit(nested([first, second, secondChild, firstChild], { 'notes/guide/child.md': '# child\n' }));
+    const paths = new Map([...plan.overwrite, ...plan.create].map((entry) => [entry.documentId, entry.path]));
+    const folder = `notes/guide~${suffix('second')}`;
+    // A listing holds no text: the parent that keeps git's folder is planned as its page.
+    assert.deepEqual(plan.pages, [{ folder: 'notes/guide', documentId: 'first' }]);
+    assert.equal(paths.get('second'), `${folder}/README.md`);
+    assert.equal(paths.get('first-child'), 'notes/guide/child.md');
+    assert.deepEqual(plan.overwrite.map((entry) => entry.documentId), ['first-child']);
+    assert.deepEqual(plan.remove, []);
+    assert.equal(paths.get('second-child'), `${folder}/child.md`);
+  });
+
+  it('removes a file a title match gave a page placed in another folder, when no page of its folder has its name', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    const child = { ...listed('child', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const plan = planLinearToGit(nested([first, second, child], { 'notes/guide/child.md': '# child\n' }));
+    assert.deepEqual(plan.overwrite, []);
+    assert.deepEqual(plan.create.map((entry) => [entry.documentId, entry.path]).sort(), [
+      ['child', `notes/guide~${suffix('second')}/child.md`], ['second', `notes/guide~${suffix('second')}/README.md`],
+    ]);
+    assert.deepEqual(plan.remove, ['notes/guide/child.md']);
+  });
+
+  it('keeps a matched file at the repository root where its document is placed', () => {
+    const files = { '100%.md': '# Full\n' };
+    const zone = nestZone(Object.keys(files));
+    const plan = planLinearToGit({
+      mapping: {
+        annotations: [{ folder: '', readme: 'README.md', team: 'ENG', project: 'Field notes' }],
+        zones: new Map([['', { team: 'ENG', project: 'Field notes', teamFolder: '', projectFolder: '' }]]) as never,
+        problems: [],
+        documents: [...zone.documents].map(([path, nesting]) => ({ path, oid: path, title: nesting.title, place, nesting })),
+        nesting: new Map([['', zone]]),
+        unsynced: [],
+        leftOut: [],
+        files: new Set(['README.md', ...Object.keys(files)]),
+      },
+      texts: new Map(Object.entries(files)),
+      places: [{ place, documents: [listed('full', '100%', '2026-01-01T00:00:00Z')] }],
+      treePaths: new Set(['README.md', ...Object.keys(files)]),
+    });
+    assert.deepEqual(plan.overwrite.map((entry) => [entry.documentId, entry.path]), [['full', '100%.md']]);
+    assert.deepEqual([plan.create, plan.remove], [[], []]);
+  });
+
+  it('names again a page whose suffixed file a parent in another folder gave up', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    const child = { ...listed('child', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const other = { ...listed('other', 'child', '2026-01-04T00:00:00Z'), parentId: 'second' };
+    const plan = planLinearToGit(nested([first, second, child, other], { [`notes/guide/child~${suffix('other')}.md`]: '# child\n', 'notes/guide/keep.md': '# keep\n' }));
+    const folder = `notes/guide~${suffix('second')}`;
+    const paths = new Map([...plan.overwrite, ...plan.create].map((entry) => [entry.documentId, entry.path]));
+    assert.equal(paths.get('child'), `${folder}/child.md`);
+    assert.equal(paths.get('other'), `${folder}/child~${suffix('other')}.md`);
+  });
+
+  it('keeps a file a title match gave up while the page placed there waits for a change', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    const secondChild = { ...listed('second-child', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const firstChild = { ...listed('first-child', 'child', '2026-01-04T00:00:00Z'), parentId: 'first' };
+    const plan = planLinearToGit({ ...nested([first, second, secondChild, firstChild], { 'notes/guide/child.md': '# child\n' }), changed: new Map([['first', { ...first, updatedAt: '2026-01-09T00:00:00Z' }]]) as never });
+    assert.deepEqual(plan.remove, []);
+    assert.ok(plan.leftOut.some((entry) => entry.documentId === 'first-child'), JSON.stringify(plan.leftOut));
+  });
+
+  it('gives a released file to the page of its exact title, not an older one that differs in case', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    const moved = { ...listed('moved', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const upper = { ...listed('upper', 'CHILD', '2026-01-04T00:00:00Z'), parentId: 'first' };
+    const exact = { ...listed('exact', 'child', '2026-01-05T00:00:00Z'), parentId: 'first' };
+    const plan = planLinearToGit(nested([first, second, moved, upper, exact], { 'notes/guide/child.md': '# child\n' }));
+    assert.deepEqual(plan.overwrite.map((entry) => [entry.documentId, entry.path]), [['exact', 'notes/guide/child.md']]);
+    assert.deepEqual(plan.remove, []);
+  });
+
+  it('places a matched folder page and its file under the parent its folder belongs to', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    const secondChild = { ...listed('second-child', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const firstChild = { ...listed('first-child', 'child', '2026-01-04T00:00:00Z'), parentId: 'first' };
+    const secondGrand = { ...listed('second-grand', 'grand', '2026-01-05T00:00:00Z'), parentId: 'second-child' };
+    const firstGrand = { ...listed('first-grand', 'grand', '2026-01-06T00:00:00Z'), parentId: 'first-child' };
+    const plan = planLinearToGit(nested([first, second, secondChild, firstChild, secondGrand, firstGrand], { 'notes/guide/child/grand.md': '# grand\n' }));
+    const paths = new Map([...plan.overwrite, ...plan.create].map((entry) => [entry.documentId, entry.path]));
+    const folder = `notes/guide~${suffix('second')}`;
+    assert.equal(paths.get('first-grand'), 'notes/guide/child/grand.md');
+    assert.equal(paths.get('second-grand'), `${folder}/child/grand.md`);
+    // A listing holds no texts: the folder page git's folder matched is planned as a page, the other with a README.
+    assert.deepEqual(plan.pages.map((page) => [page.documentId, page.folder]).sort(), [['first', 'notes/guide'], ['second-child', `${folder}/child`]]);
+    assert.equal(paths.get('first-child'), 'notes/guide/child/README.md');
+    assert.deepEqual(plan.remove, []);
+  });
+
+  it('moves a matched folder page\'s README with its folder when its parent takes a suffixed folder', () => {
+    const first = listed('first', 'guide', '2026-01-01T00:00:00Z');
+    const second = listed('second', 'guide', '2026-01-02T00:00:00Z');
+    const secondChild = { ...listed('second-child', 'child', '2026-01-03T00:00:00Z'), parentId: 'second' };
+    const secondGrand = { ...listed('second-grand', 'grand', '2026-01-05T00:00:00Z'), parentId: 'second-child' };
+    const documents = [first, second, secondChild, secondGrand];
+    const read = new Map(documents.map((document) => [document.id, { ...document, content: document.id === 'second-child' ? 'Child text.\n' : `# ${document.title}\n` }]));
+    const plan = planLinearToGit({ ...nested(documents, { 'notes/guide/child/grand.md': '# grand\n' }), read: read as never });
+    const folder = `notes/guide~${suffix('second')}/child`;
+    const readme = plan.create.find((entry) => entry.documentId === 'second-child');
+    // The screen orders and holds back pages by this folder: it is the one the README is written in.
+    assert.deepEqual([readme?.path, readme?.folder], [`${folder}/README.md`, folder]);
+  });
+
+  it('gives a parent whose folder name a file takes a suffixed folder, with its pages in it', () => {
+    const parent = listed('guide', 'guide', '2026-01-01T00:00:00Z');
+    const child = { ...listed('child', 'child', '2026-01-02T00:00:00Z'), parentId: 'guide' };
+    const plan = planLinearToGit(nested([parent, child], {}, ['notes/guide']));
+    const folder = `notes/guide~${suffix('guide')}`;
+    assert.deepEqual(plan.create.map((entry) => [entry.documentId, entry.path]).sort(), [['child', `${folder}/child.md`], ['guide', `${folder}/README.md`]]);
+  });
+
+  it('reads a folder page\'s empty body as an empty text, as capture does', () => {
+    const parent = listed('guides', 'guides', '2026-01-01T00:00:00Z');
+    const child = { ...listed('setup', 'Setup', '2026-01-02T00:00:00Z'), parentId: 'guides' };
+    const plan = planLinearToGit({
+      ...nested([parent, child], { 'notes/guides/Setup.md': '# Setup\n' }),
+      read: new Map([['guides', { ...parent, content: null }], ['setup', { ...child, content: '# Setup\n' }]]) as never,
+    });
+    assert.deepEqual(plan.pages, []);
+    assert.deepEqual(plan.create.map((entry) => [entry.documentId, entry.path]), [['guides', 'notes/guides/README.md']]);
+  });
+
+  it('gives a page titled README under a parent another name: the folder\'s README is the parent\'s text', () => {
+    const parent = listed('guides', 'guides', '2026-01-01T00:00:00Z');
+    const readme = { ...listed('readme', 'README', '2026-01-02T00:00:00Z'), parentId: 'guides' };
+    const setup = { ...listed('setup', 'Setup', '2026-01-03T00:00:00Z'), parentId: 'guides' };
+    const plan = planLinearToGit(input([parent, readme, setup]));
+    const paths = new Map(plan.create.map((entry) => [entry.documentId, entry.path]));
+    assert.equal(paths.get('guides'), 'notes/guides/README.md');
+    assert.equal(paths.get('setup'), 'notes/guides/Setup.md');
+    assert.equal(paths.get('readme'), `notes/guides/README~${suffix('readme')}.md`);
+  });
+
+  it('names the pages of a parent that takes a file git holds inside that parent\'s folder, keeping its README name', () => {
+    const parent = listed('guides', 'guides', '2026-01-01T00:00:00Z');
+    const readme = { ...listed('readme', 'README', '2026-01-02T00:00:00Z'), parentId: 'guides' };
+    const setup = { ...listed('setup', 'Setup', '2026-01-03T00:00:00Z'), parentId: 'guides' };
+    const plan = planLinearToGit(input([parent, readme, setup], { 'notes/guides.md': '# guides\n\nOur guides.\n' }));
+    assert.deepEqual(plan.overwrite.map((entry) => [entry.documentId, entry.path]), [['guides', 'notes/guides.md']]);
+    const paths = new Map(plan.create.map((entry) => [entry.documentId, entry.path]));
+    assert.equal(paths.get('setup'), 'notes/guides/Setup.md');
+    assert.equal(paths.get('readme'), `notes/guides/README~${suffix('readme')}.md`);
+  });
+
+  it('names a page\'s folder as capture does: a slash and `assets` in its title are encoded into one folder name', () => {
+    const slash = listed('q', 'Q1/Q2', '2026-01-01T00:00:00Z');
+    const assets = listed('a', 'assets', '2026-01-02T00:00:00Z');
+    const pages = [{ ...listed('p', 'p', '2026-01-03T00:00:00Z'), parentId: 'q' }, { ...listed('r', 'r', '2026-01-04T00:00:00Z'), parentId: 'a' }];
+    const plan = planLinearToGit(input([slash, assets, ...pages]));
+    assert.deepEqual(plan.create.map((entry) => [entry.documentId, entry.path]).sort(), [
+      ['a', 'notes/%61ssets/README.md'], ['p', 'notes/Q1%2FQ2/p.md'], ['q', 'notes/Q1%2FQ2/README.md'], ['r', 'notes/%61ssets/r.md'],
+    ]);
+  });
+
+  it('imports a page with pages under it, as well as its pages', () => {
+    const child = { ...listed('setup', 'Setup', '2026-01-02T00:00:00Z'), parentId: 'guides' };
+    const plan = planLinearToGit(input([listed('guides', 'guides', '2026-01-01T00:00:00Z'), child]));
+    assert.deepEqual(plan.create.map((entry) => [entry.documentId, entry.path]).sort(), [['guides', 'notes/guides/README.md'], ['setup', 'notes/guides/Setup.md']]);
   });
 
   it('gives a title shared by two documents to the older one, and the newer a name with its id suffix', () => {
@@ -1487,6 +2003,15 @@ describe('planning an initial sync from Linear', () => {
       assert.deepEqual([plan.create, plan.remove], [[], []]);
     });
 
+    it('holds back the new pages under a page that changed, also one below the top level: their folder is not settled', () => {
+      const top = listed('docs', 'docs', '2026-01-01T00:00:00Z');
+      const page = { ...listed('guides', 'guides', '2026-01-02T00:00:00Z'), parentId: 'docs' };
+      const child = { ...listed('setup', 'Setup', '2026-01-03T00:00:00Z'), parentId: 'guides' };
+      const plan = planLinearToGit({ ...input([top, page, child]), changed: gone('guides') });
+      assert.deepEqual(plan.create.map((entry) => [entry.documentId, entry.path]), [['docs', 'notes/docs/README.md']]);
+      assert.deepEqual(changedOut(plan).map(([id]) => id), ['guides', 'setup']);
+    });
+
     it('is reported without a file under a name made from its id, since no hook has seen its title', () => {
       const plan = planLinearToGit({ ...input([listed('colon', 'Q3: goals', '2026-01-01T00:00:00Z')]), changed: gone('colon') });
       assert.deepEqual(changedOut(plan), [['colon', 'notes/colon.md']]);
@@ -1543,15 +2068,15 @@ describe('planning an initial sync from Linear', () => {
         ['Q3: plans?', 'notes/Q3%3A plans%3F.md'],
         ['a*b', 'notes/a%2Ab.md'],
         [' lead', 'notes/ lead.md'],
-        ['guides/setup', 'notes/guides/setup.md'],
-        ['/root', 'notes/%00/root.md'],
-        ['a/../b', 'notes/a/%2E%2E/b.md'],
+        ['guides/setup', 'notes/guides%2Fsetup.md'],
+        ['/root', 'notes/%2Froot.md'],
+        ['a/../b', 'notes/a%2F..%2Fb.md'],
         ['end.', 'notes/end%2E.md'],
         ['50%', 'notes/50%25.md'],
         ['CON', 'notes/%43ON.md'],
         ['pipe|and\\slash', 'notes/pipe%7Cand%5Cslash.md'],
         ['--config=x', 'notes/--config=x.md'],
-        ['a/-b', 'notes/a/-b.md'],
+        ['a/-b', 'notes/a%2F-b.md'],
       ],
     );
     // The title stays the document's; the file's own title is its encoded path.
@@ -1562,6 +2087,235 @@ describe('planning an initial sync from Linear', () => {
 });
 
 describe('the security gate of an initial sync from Linear', () => {
+  for (const { refusal, expected } of [
+    { refusal: 'the root title', expected: ['doc-agenda', 'doc-notes', 'doc-weekly'] },
+    { refusal: 'the child title', expected: ['doc-agenda', 'doc-weekly'] },
+    { refusal: 'the parent README path', expected: ['doc-agenda', 'doc-notes', 'doc-weekly'] },
+  ]) {
+    it(`keeps descendants out when a title check refuses ${refusal}`, async () => {
+      const fixture = await createFixture();
+      try {
+        await fixture.seed({
+          'README.md': '---\nlinear-team: ENG\n---\n\n# Engineering\n',
+        });
+        const config = resolveStateConfig({});
+        const git = await fixture.clone('gate');
+        const fetched = await fetchState(git, config);
+        const mapping = await loadMapping(git, fetched.tracked);
+        const world = fakeWorld();
+        const place = { teamId: 'team-eng' };
+        world.linear.documents = [
+          doc('doc-readme', 'README', place, '# Engineering\n'),
+          doc('doc-notes', '-notes', place, '# Notes\n\nMeeting notes.\n'),
+          { ...doc('doc-weekly', '0', place, '# Weekly\n\nTeam notes.\n'), parentDocumentId: 'doc-notes' },
+          { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: 'doc-weekly' },
+        ];
+        const linear = new LinearClient({ token: 'test', baseUrl: LINEAR_API, fetch: fakeFetch(world) });
+        const { targets } = await resolveTargets(linear, mapping.zones.values());
+        assert.ok(targets);
+        const context = { git, fetched, mapping, targets, linear, identity: NEUTRAL_IDENTITY, pushedKey: new PushedKey('client-secret', 'owner/repo') };
+        const security: SecurityGate = {
+          configured: true,
+          async check(files) {
+            const refused = refusal === 'the parent README path' ? files.has('%2Dnotes/README.md')
+              : [...files.values()].some((value) => contentBytes(value).toString().split('\n').includes(refusal === 'the root title' ? '-notes' : '0'));
+            return refused ? [{ hook: 'title-check', line: 1 }] : [];
+          },
+        };
+
+        const plan = await planLinearToGitFromRepository(context, security);
+        assert.deepEqual(plan.leftOut.filter(({ rules }) => rules.includes('security-hook')).map(({ documentId }) => documentId).sort(), expected);
+        const { result } = await confirmLinearToGit(context, {
+          config, github: { repository: 'owner/repo', token: 'gh-token', apiUrl: GITHUB_API, fetch: fakeFetch(world) },
+          security, stopAfterDocuments: undefined,
+        });
+        assert.equal(result.complete, true, result.code);
+        assert.deepEqual(result.leftOutAtRecord.filter(({ rule }) => rule === 'security-hook').map(({ path }) => path).sort(), expected.map((id) => `${id}.md`));
+        assert.deepEqual(result.created, refusal === 'the child title' ? ['%2Dnotes/README.md'] : []);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  it('plans tracked heading-only folders without constructing the security gate or checking their titles', async (t) => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seed({
+        '.pre-commit-config.yaml': PRE_COMMIT + `  - repo: local
+    hooks:
+      - id: title-check
+        alias: security
+        name: Title check
+        entry: 'true'
+        language: system
+`,
+        'README.md': '---\nlinear-team: ENG\n---\n\n# Engineering\n',
+        '%2Dnotes/agenda.md': '# Agenda\n',
+      });
+      const config = resolveStateConfig({});
+      const git = await fixture.clone('gate');
+      const fetched = await fetchState(git, config);
+      const mapping = await loadMapping(git, fetched.tracked);
+      const world = fakeWorld();
+      const place = { teamId: 'team-eng' };
+      world.linear.documents = [
+        doc('doc-readme', 'README', place, '# Engineering\n'),
+        doc('doc-notes', '-notes', place, '# -notes\n'),
+        { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: 'doc-notes' },
+      ];
+      const linear = new LinearClient({ token: 'test', baseUrl: LINEAR_API, fetch: fakeFetch(world) });
+      const { targets } = await resolveTargets(linear, mapping.zones.values());
+      assert.ok(targets);
+      const context = { git, fetched, mapping, targets, linear, identity: NEUTRAL_IDENTITY, pushedKey: new PushedKey('client-secret', 'owner/repo') };
+      let closed = false;
+      const security: SecurityGate = {
+        configured: true,
+        async check() { assert.fail('checked a folder already in Git'); },
+        async close() { closed = true; },
+      };
+      const plan = await planLinearToGitFromRepository(context, security);
+      assert.deepEqual(plan.create, []);
+      assert.deepEqual(plan.pages, [{ folder: '%2Dnotes', documentId: 'doc-notes' }]);
+      assert.equal(closed, true);
+      const readBlob = git.readBlob.bind(git);
+      t.mock.method(git, 'readBlob', (...args: Parameters<Git['readBlob']>) => {
+        assert.ok(!args[0].endsWith(':.pre-commit-config.yaml'), 'constructed the security gate');
+        return readBlob(...args);
+      });
+      assert.deepEqual(await planLinearToGitFromRepository(context), plan);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  for (const [body, headingOnly] of [['# notes\n', true], ['# Notes\n\nWorking notes.\n', false]] as const) {
+    it(`skips checking a provisional README for a tracked folder and checks it if written (${headingOnly ? 'heading only' : 'authored text'})`, async () => {
+      const fixture = await createFixture();
+      try {
+        await fixture.seed({
+          'README.md': '---\nlinear-team: ENG\n---\n\n# Engineering\n',
+          'notes/reference.txt': 'Reference material.',
+        });
+        const config = resolveStateConfig({});
+        const clone = await fixture.clone('gate');
+        const git = new Git(clone.dir, { PATH: process.env.PATH });
+        const fetched = await fetchState(git, config);
+        const mapping = await loadMapping(git, fetched.tracked);
+        const world = fakeWorld();
+        const place = { teamId: 'team-eng' };
+        world.linear.documents = [
+          doc('doc-readme', 'README', place, '# Engineering\n'),
+          doc('doc-notes', 'notes', place, body),
+          { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: 'doc-notes' },
+        ];
+        const linear = new LinearClient({ token: 'test', baseUrl: LINEAR_API, fetch: fakeFetch(world) });
+        const { targets } = await resolveTargets(linear, mapping.zones.values());
+        assert.ok(targets);
+        const context = { git, fetched, mapping, targets, linear, identity: NEUTRAL_IDENTITY, pushedKey: new PushedKey('client-secret', 'owner/repo') };
+        const security: SecurityGate = {
+          configured: true,
+          async check(files) { return files.has('notes/README.md') ? [{ hook: 'title-check', line: 1 }] : []; },
+        };
+        const dry = await planLinearToGitFromRepository(context, security);
+        assert.deepEqual(dry.leftOut, []);
+        const { result } = await confirmLinearToGit(context, {
+          config, github: { repository: 'owner/repo', token: 'gh-token', apiUrl: GITHUB_API, fetch: fakeFetch(world) },
+          security, stopAfterDocuments: undefined,
+        });
+        assert.equal(result.complete, true, result.code);
+        assert.deepEqual(result.created, headingOnly ? ['notes/agenda.md'] : []);
+        assert.deepEqual(result.leftOutAtRecord.map(({ path }) => path).sort(), headingOnly ? [] : ['doc-agenda.md', 'doc-notes.md']);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  it('holds children when a folder page is screened at a fallback path', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seed({
+        'README.md': '---\nlinear-team: ENG\n---\n\n# Engineering\n',
+        'notes/README.md/reference.txt': 'Reference material.',
+      });
+      const config = resolveStateConfig({});
+      const clone = await fixture.clone('gate');
+      const git = new Git(clone.dir, { PATH: process.env.PATH });
+      const fetched = await fetchState(git, config);
+      const mapping = await loadMapping(git, fetched.tracked);
+      const world = fakeWorld();
+      const place = { teamId: 'team-eng' };
+      world.linear.documents = [
+        doc('doc-readme', 'README', place, '# Engineering\n'),
+        doc('doc-notes', 'notes', place, '# Notes\n\nWorking notes.\n'),
+        { ...doc('doc-agenda', 'agenda', place, '# Agenda\n'), parentDocumentId: 'doc-notes' },
+      ];
+      const linear = new LinearClient({ token: 'test', baseUrl: LINEAR_API, fetch: fakeFetch(world) });
+      const { targets } = await resolveTargets(linear, mapping.zones.values());
+      assert.ok(targets);
+      const context = { git, fetched, mapping, targets, linear, identity: NEUTRAL_IDENTITY, pushedKey: new PushedKey('client-secret', 'owner/repo') };
+      const checked: string[] = [];
+      const security: SecurityGate = {
+        configured: true,
+        async check(files) {
+          checked.push(...files.keys());
+          return files.has('notes.md') ? [{ hook: 'title-check', line: 1 }] : [];
+        },
+      };
+      const { result } = await confirmLinearToGit(context, {
+        config, github: { repository: 'owner/repo', token: 'gh-token', apiUrl: GITHUB_API, fetch: fakeFetch(world) },
+        security, stopAfterDocuments: undefined,
+      });
+      assert.equal(result.complete, true, result.code);
+      assert.equal(checked[0], 'notes.md');
+      assert.ok(!checked.includes('notes/agenda.md'));
+      assert.deepEqual(result.created, []);
+      assert.deepEqual(result.leftOutAtRecord.map(({ path }) => path).sort(), ['doc-agenda.md', 'doc-notes.md']);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('records no folder name the hooks refuse for a page with only its heading, nor the pages below it', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seed(TREE);
+      const config = resolveStateConfig({});
+      const git = await fixture.clone('gate');
+      const fetched = await fetchState(git, config);
+      const mapping = await loadMapping(git, fetched.tracked);
+      const world = fakeWorld();
+      const SECRET = ['blocked', 'value', '731'].join('-');
+      world.linear.documents = [
+        ...linearDocuments(),
+        doc('doc-secret-parent', SECRET, { projectId: 'project-api' }, `# ${SECRET}\n`),
+        { ...doc('doc-secret-kid', 'kid', { projectId: 'project-api' }, `# Kid\n\n${CANARY}\n`), parentDocumentId: 'doc-secret-parent' },
+      ];
+      const linear = new LinearClient({ token: 'test', baseUrl: LINEAR_API, fetch: fakeFetch(world) });
+      const { targets } = await resolveTargets(linear, mapping.zones.values());
+      assert.ok(targets);
+      // The hooks refuse the name wherever they see it: in a path or in a text.
+      const security: SecurityGate = {
+        configured: true,
+        async check(files) {
+          return [...files].some(([path, content]) => path.includes(SECRET) || contentBytes(content).toString().includes(SECRET)) ? [{ hook: 'secret-check', line: 1 }] : [];
+        },
+      };
+      const { result } = await confirmLinearToGit(
+        { git, fetched, mapping, targets, linear, identity: NEUTRAL_IDENTITY, pushedKey: new PushedKey('client-secret', 'owner/repo') },
+        { config, github: { repository: 'owner/repo', token: 'gh-token', apiUrl: GITHUB_API, fetch: fakeFetch(world) }, security, stopAfterDocuments: undefined },
+      );
+      assert.equal(result.complete, true, result.code);
+      assert.ok(result.leftOutAtRecord.some((entry) => entry.rule === 'security-hook'));
+      assert.ok(result.leftOutAtRecord.every((entry) => !entry.path.includes(SECRET)));
+      const folders = await fixture.remote.text(['show', 'refs/mdbisync/ids:folders.json']).catch(() => '{}');
+      assert.ok(!folders.includes(SECRET), `folders.json: ${folders}`);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it("keeps Linear's text and the files it embeds out of the record when a hook finds a secret", async () => {
     const fixture = await createFixture();
     try {
@@ -1698,7 +2452,7 @@ describe('the security gate of an initial sync from Linear', () => {
         assert.ok(result.progressPushes > 0);
         assert.ok(!result.created.some((path) => path.includes('faq')), result.created.join(', '));
         // A clean title keeps its path.
-        assert.ok(result.created.includes('eng/ops/runbook.md'));
+        assert.ok(result.created.includes('eng/ops%2Frunbook.md'));
         const objects = await fixture.remote.text(['cat-file', '--batch-all-objects', '--batch']);
         assert.ok(!objects.includes(TOKEN), 'the title reached the remote');
         const texts = [renderReverseConfirmed(lastPlan!, result), pullRequestBody(lastPlan!, result), ...[...world.github.pullRequests.values()].map((pr) => `${pr.title}\n${pr.body}`)];
@@ -1722,10 +2476,10 @@ describe('the security gate of an initial sync from Linear', () => {
         const result = await gated(fixture, world, (text) => text.includes(SECRET) || linksLinear(text), steps);
         assert.deepEqual(result.leftOutAtRecord.sort((a, b) => a.path.localeCompare(b.path)), [
           { path: 'eng/notes/faq.md', rule: 'security-hook' },
-          { path: 'eng/ops/runbook.md', rule: 'security-hook' },
+          { path: 'eng/ops%2Frunbook.md', rule: 'security-hook' },
         ]);
         const tree = (await fixture.remote.text(['ls-tree', '-r', '--name-only', 'refs/mdbisync/linear'])).split('\n');
-        assert.ok(!tree.includes('eng/ops/runbook.md') && !tree.includes('eng/notes/faq.md'));
+        assert.ok(!tree.includes('eng/ops%2Frunbook.md') && !tree.includes('eng/notes/faq.md'));
         const objects = await fixture.remote.text(['cat-file', '--batch-all-objects', '--batch']);
         assert.ok(!objects.includes(url('doc-faq')), 'a refused link reached the remote');
       } finally {
@@ -1746,7 +2500,7 @@ describe('the security gate of an initial sync from Linear', () => {
         const result = await gated(fixture, world, (text) => text.includes(SECRET), steps);
         // The runbook's text with the FAQ's URL was staged too: it has an answer, and is not left waiting for one.
         assert.deepEqual(result.leftOutAtRecord, [{ path: 'eng/notes/faq.md', rule: 'security-hook' }]);
-        assert.equal(await fixture.remote.text(['show', 'refs/mdbisync/linear:eng/ops/runbook.md']), `# Runbook\n\nSee [the FAQ](<${url('doc-faq')}>).`);
+        assert.equal(await fixture.remote.text(['show', 'refs/mdbisync/linear:eng/ops%2Frunbook.md']), `# Runbook\n\nSee [the FAQ](<${url('doc-faq')}>).`);
       } finally {
         await fixture.cleanup();
       }
@@ -1762,7 +2516,7 @@ describe('the security gate of an initial sync from Linear', () => {
         world.linear.documents = linearDocuments().map((d) => (d.id === 'doc-runbook' ? { ...d, content: `# Runbook\n\nSee [the FAQ](${url('doc-faq')}).\n` } : d));
         const result = await gated(fixture, world, linksLinear, steps);
         assert.ok(result.leftOutAtRecord.some((entry) => entry.path === 'eng/notes/faq.md' && entry.rule === 'title-not-a-path'), JSON.stringify(result.leftOutAtRecord));
-        assert.ok(result.leftOutAtRecord.some((entry) => entry.path === 'eng/ops/runbook.md' && entry.rule === 'security-hook'), JSON.stringify(result.leftOutAtRecord));
+        assert.ok(result.leftOutAtRecord.some((entry) => entry.path === 'eng/ops%2Frunbook.md' && entry.rule === 'security-hook'), JSON.stringify(result.leftOutAtRecord));
         const objects = await fixture.remote.text(['cat-file', '--batch-all-objects', '--batch']);
         assert.ok(!objects.includes(url('doc-faq')), 'a refused link reached the remote');
       } finally {
@@ -1927,6 +2681,35 @@ describe('the security gate of an initial sync from Linear', () => {
       assert.deepEqual(run.result.leftOutAtRecord, []);
       const uploads = await run.fixture.remote.text(['show', 'refs/mdbisync/uploads:uploads.json']);
       assert.ok(uploads.includes(url), 'the passed URL is missing from the cache');
+    } finally {
+      await run.fixture.cleanup();
+    }
+  });
+
+  it('leaves out a document whose text a left-out link target puts past the Markdown limits, before the hooks read it', async () => {
+    // The runbook links the FAQ, a new document left out (its text reads as front matter): the link turns back into
+    // its Linear URL. Tables `fix` ends one after another fit its budget with the relative link, not with that URL.
+    const faq = `https://linear.app/example-team/document/doc-faq`;
+    const chain = (count: number) => '| A |\n| -- |\ntext\n'.repeat(count);
+    const runbook = (count: number, link: string) => `# Runbook\n\n${chain(count)}See [the FAQ](${link}).\n${chain(3)}`;
+    const fits = (text: string) => { try { fixText(text); return true; } catch (error) { if (error instanceof MarkdownLimitError) return false; throw error; } };
+    // The shortest chain that does not fit with the URL; it still fits with the relative link.
+    let [low, count] = [0, 200];
+    while (low < count) {
+      const middle = (low + count) >> 1;
+      if (fits(runbook(middle, `<${faq}>`))) low = middle + 1;
+      else count = middle;
+    }
+    assert.ok(fits(runbook(count, '../notes/faq.md')) && !fits(runbook(count, `<${faq}>`)), 'no chain fits only with the relative link');
+    const run = await importUpload('limit-after-left-out', 'never-written', `${UPLOADS_HOST}/0/chart.pdf`, (d) => (
+      d.id === 'doc-faq' ? { ...d, content: `---\nlinear-team: DOCS\n---\nLooks like metadata. ${CANARY}` }
+        : d.id === 'doc-runbook' ? { ...d, content: runbook(count, faq) } : d
+    ));
+    try {
+      assert.deepEqual(run.result.leftOutAtRecord, [
+        { path: 'eng/notes/faq.md', rule: 'front-matter-boundary' },
+        { path: 'eng/ops%2Frunbook.md', rule: 'markdown-complexity' },
+      ]);
     } finally {
       await run.fixture.cleanup();
     }

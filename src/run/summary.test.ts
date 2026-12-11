@@ -1,10 +1,29 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { cell } from './summary.ts';
+import { cell, nameCell } from './summary.ts';
 import { MARKUP_TEXTS, tableRows } from './summary-test-helpers.ts';
 import { runScaleScript } from '../scale-test-helpers.ts';
 
 const roundTrip = (text: string) => tableRows(`| Head |\n| --- |\n| ${cell(text)} |\n`);
+
+describe('nameCell', () => {
+  it('keeps a name in one cell without interpreting links, pipes or backticks', () => {
+    const names = [...MARKUP_TEXTS, 'line\none\r\ntwo', '  ` ``  ', '`name`'];
+    const markdown = ['| Name |', '| --- |', ...names.map((name) => `| ${nameCell(name)} |`)].join('\n');
+    assert.deepEqual(tableRows(markdown, { allowLinks: false }).slice(1), names.map((name) => [name.replace(/[\r\n]+/g, ' ')]));
+    // GitHub consumes the last backslash before a pipe. The local parser splits
+    // at the pipe when there are two backslashes, so check the source here.
+    assert.equal(nameCell('name\\|next'), '`name\\\\|next`');
+  });
+
+  it('keeps delimiters within GitHub’s limit for names with long backtick runs', () => {
+    const backticks = '`'.repeat(80);
+    const name = `Before ${backticks} www.example.test https://example.test/notes|${backticks}`;
+    const formatted = nameCell(name);
+    assert.doesNotMatch(formatted, /`{81}/);
+    assert.deepEqual(tableRows(`| Name |\n| --- |\n| ${formatted} |\n`, { allowLinks: false }), [['Name'], [name]]);
+  });
+});
 
 describe('cell', () => {
   it('shows every untrusted text as itself, one row, with only self-describing links', () => {

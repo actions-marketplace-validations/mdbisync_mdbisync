@@ -23,6 +23,7 @@ import { type Fixture, IDENTITY, createFixture } from '../../src/state/test-help
 import { STAGE_FOLDER } from '../../src/sync/staged.ts';
 import { canaryNameLeaks } from './harness/security-canary.ts';
 import { MARKS } from '../../src/sync/marks.ts';
+import { readCaptureCheckpoints } from '../../src/sync/recorded.ts';
 
 const MAIN = fileURLToPath(new URL('../../src/action/main.ts', import.meta.url));
 const linux = process.platform === 'linux' && existsSync('/proc/self/environ');
@@ -375,6 +376,28 @@ for (const file of process.argv.slice(2)) {
     assert.deepEqual([world.minted, world.revoked], [1, 1]);
   });
 
+  it('upgrades unsigned capture checkpoints in a staged sync', async () => {
+    const time = '2026-01-01T00:00:00.000Z';
+    const ref = stateRef(config, 'ids');
+    const parent = await fixture.remote.revParse(ref);
+    const key = new PushedKey(clientSecret, 'owner/repo');
+    const path = 'docs/plan.md';
+    const digest = 'a'.repeat(64);
+    const blob = await fixture.remote.revParse(`${stateRef(config, 'linear')}:${path}`);
+    const ids = new Map([[path, {id: 'plan', observedDigest: digest, observedMac: key.observedMac(path, 'plan', blob, digest)}]]);
+    const legacy = await commitIds(fixture.remote, parent, ids, IDENTITY, {
+      message: `Record document ids\n\nDocument-recorded: plan ${time}`,
+    });
+    await fixture.remote.run(['update-ref', ref, legacy, parent]);
+
+    const run = await stagedRun('checkpoint-upgrade');
+    assert.ok(run.stage.includes('GetDocuments'));
+    assert.deepEqual(run.apply, []);
+    const head = await fixture.remote.revParse(ref);
+    const checkpoints = await readCaptureCheckpoints(fixture.remote, head, await fixture.remote.revParse(stateRef(config, 'linear')), key);
+    assert.equal(checkpoints.cursor, time);
+  });
+
   it('control: hooks run inside the action\'s own step can read its secrets through /proc', async () => {
     edit('Edited in Linear.\n');
     const sync = await action('sync', { operation: 'sync' });
@@ -536,7 +559,7 @@ for (const file of process.argv.slice(2)) {
     assert.equal(dry.status, 0, dry.stdout);
     for (const text of await reportTexts(dry, 'git-dry')) assert.ok(!text.includes('private-canary'), text);
     assert.deepEqual(await trashOf('git-dry'), { planned: ['docs/doc-retired.md', 'docs/held.md'], trashed: undefined });
-    assert.match(await readFile(join(fixture.root, 'git-dry-report', 'summary.md'), 'utf8'), /^\| docs\/held\.md \| project "Field notes" of team "ENG" \| held \|$/m);
+    assert.match(await readFile(join(fixture.root, 'git-dry-report', 'summary.md'), 'utf8'), /^\| `docs\/held\.md` \| `project "Field notes" of team "ENG"` \| `held` \|$/m);
     assert.deepEqual(world.writes, []);
 
     // The staged steps: the stage step has nothing to stage from git, so the apply step has no answer for any title.
@@ -547,7 +570,7 @@ for (const file of process.argv.slice(2)) {
     assert.equal(apply.status, 0, apply.stdout);
     for (const text of await reportTexts(apply, 'git-apply')) assert.ok(!text.includes('private-canary'), text);
     assert.deepEqual(await trashOf('git-apply'), { planned: ['docs/doc-retired.md', 'docs/held.md'], trashed: ['docs/doc-retired.md', 'docs/held.md'] });
-    assert.match(await readFile(join(fixture.root, 'git-apply-report', 'summary.md'), 'utf8'), /### Moved to trash[\s\S]*^\| docs\/held\.md \|$/m);
+    assert.match(await readFile(join(fixture.root, 'git-apply-report', 'summary.md'), 'utf8'), /### Moved to trash[\s\S]*^\| `docs\/held\.md` \|$/m);
     for (const id of ['held', 'doc-retired']) assert.equal(world.linear.documents.find((document) => document.id === id)?.trashed, true, id);
   });
 

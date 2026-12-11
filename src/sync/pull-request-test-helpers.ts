@@ -10,8 +10,8 @@ import { runCli } from '../cli.ts';
 import { assertWritesMatchWorld, markWorld } from '../run/test-helpers.ts';
 import { detectConflicts, MARKERS } from '../merge/index.ts';
 import { type RunReport } from '../run/finish.ts';
-import { FAKE_APP_SLUG, type FakeCheck, type FakeDocument, type FakeWorld, GITHUB_API, LINEAR_API, fakeFetch, fakeWorld, touch, virtualCheckClock } from '../setup/test-helpers.ts';
-import { type Fixture, createFixture, mergeOnGitHub, remoteRef } from '../state/test-helpers.ts';
+import { FAKE_APP_SLUG, type FakeCheck, type FakeDocument, type FakeWorld, GITHUB_API, LINEAR_API, copyWorld, fakeFetch, fakeWorld, touch, virtualCheckClock } from '../setup/test-helpers.ts';
+import { type Fixture, copyFixture, createFixture, githubMergeTree, mergeOnGitHub, remoteRef } from '../state/test-helpers.ts';
 
 export const CANARY = 'kx-3c9d1e72';
 
@@ -23,7 +23,7 @@ export const PRE_COMMIT = `repos:
   - repo: local
     hooks:
       - id: stable-fix
-      - id: aligned-table
+      - id: add-footnote
 `;
 
 export const MANY = 20;
@@ -49,6 +49,8 @@ export function pullRequestHarness() {
   let cwd: string;
   let world: FakeWorld;
   let fetchOverride: typeof fetch | undefined;
+  /** The override injects no fault (it watches requests, edits as a person would or refuses as GitHub does), so the run's reported writes are still checked. */
+  let overrideKeepsWritesCheck = false;
   let concurrentMove = false;
   let concurrentSyncMove = false;
   let deletedSuspendedDuringRun = false;
@@ -64,20 +66,41 @@ export function pullRequestHarness() {
   const reportFile = () => join(fixture.root, 'report.json');
   const summaryFile = () => join(fixture.root, 'summary.md');
 
+  /**
+   * The repositories and world right after the initial sync every test starts from: built (and checked) by the
+   * first test of the process, copied for each later one.
+   */
+  let seeded: { fixture: Fixture; world: FakeWorld } | undefined;
+  /** The world's hooks, which act on this harness's current fixture. */
+  const attach = (target: FakeWorld) => {
+    target.github.merge = mergeOnRemote;
+    // A pull request whose branch was deleted still answers; its head then shows no commit here.
+    target.github.pullRequestHead = async (pr) => (await remoteRef(fixture, `refs/heads/${pr.head}`)) ?? '';
+  };
+
   beforeEach(async () => {
-    fixture = await createFixture();
-    await fixture.seed(TREE);
-    cwd = (await fixture.clone('engine')).dir;
-    world = fakeWorld();
     fetchOverride = undefined;
+    overrideKeepsWritesCheck = false;
     concurrentMove = false;
     concurrentSyncMove = false;
-    world.github.checks = new Map();
-    world.github.merge = mergeOnRemote;
-    // A pull request whose branch was deleted still answers; its head then shows no commit here.
-    world.github.pullRequestHead = async (pr) => (await remoteRef(fixture, `refs/heads/${pr.head}`)) ?? '';
-    const initial = await cli('initial-sync', { MDBISYNC_DIRECTION: 'git-to-linear', MDBISYNC_CONFIRM: 'true' });
-    assert.equal(initial.result.exitCode, 0, initial.result.stderr);
+    if (seeded !== undefined) {
+      fixture = await copyFixture(seeded.fixture);
+      world = copyWorld(seeded.world);
+      attach(world);
+    } else {
+      fixture = await createFixture();
+      await fixture.seed(TREE);
+      await fixture.clone('engine');
+      world = fakeWorld();
+      world.github.checks = new Map();
+      attach(world);
+    }
+    cwd = join(fixture.root, 'engine');
+    if (seeded === undefined) {
+      const initial = await cli('initial-sync', { MDBISYNC_DIRECTION: 'git-to-linear', MDBISYNC_CONFIRM: 'true' });
+      assert.equal(initial.result.exitCode, 0, initial.result.stderr);
+      seeded = { fixture: await copyFixture(fixture), world: copyWorld(world) };
+    }
     start = await rev('refs/heads/main');
     syncValues = [];
     normalValues = [];
@@ -114,7 +137,7 @@ export function pullRequestHarness() {
     const report = JSON.parse(await readFile(reportFile(), 'utf8')) as RunReport;
     const texts = [result.stdout, result.stderr, summary, JSON.stringify(report), ...world.github.pullRequests.map((pr) => `${pr.title}\n${pr.body}`)];
     for (const text of texts) assert.ok(!text.includes(CANARY), 'content reached the output or a pull request (I5)');
-    await assertWritesMatchWorld(world, fixture, mark, report.writes, { faults: fetchOverride !== undefined, movedByOthers: [...(concurrentMove ? ['ids'] as const : []), ...(deletedSuspendedDuringRun ? ['suspendedBranch'] as const : []), ...(concurrentSyncMove ? ['syncBranch'] as const : [])] });
+    await assertWritesMatchWorld(world, fixture, mark, report.writes, { faults: fetchOverride !== undefined && !overrideKeepsWritesCheck, movedByOthers: [...(concurrentMove ? ['ids'] as const : []), ...(deletedSuspendedDuringRun ? ['suspendedBranch'] as const : []), ...(concurrentSyncMove ? ['syncBranch'] as const : [])] });
     assertNoRerun();
     return { result, report, summary, clock, writes: world.writes.slice(writesBefore), linearRequests: linearRequests.length - linearBefore, linearApiRequests: linearRequests.slice(linearBefore).filter((url) => !url.startsWith(`${LINEAR_API}/oauth/`)).length };
   }
@@ -139,8 +162,31 @@ export function pullRequestHarness() {
     return run;
   }
 
-  /** GitHub's merge with a merge commit, done on the bare remote: parents (base, head), refused when the head moved. */
+  /**
+   * GitHub's merge with a merge commit, done on the bare remote: parents (base, head), refused when the head moved,
+   * and refused as conflicting where GitHub would be (`githubMergeTree`).
+   */
   const mergeOnRemote = (pr: { head: string; base: string; number: number }, sha: string) => mergeOnGitHub(fixture, pr, sha);
+
+  /** The merge bases of `head` with the tracked branch; more than one is a criss-cross, which GitHub calls conflicting. */
+  const mergeBases = async (head: string) => (await fixture.remote.text(['merge-base', '--all', 'refs/heads/main', head])).split('\n').filter(Boolean);
+
+  /**
+   * Gives the repository CI as GitHub runs it: a check `ci` starts on each commit whose checks a run reads, unless
+   * GitHub calls that head conflicting against the tracked branch, where no pull request checks run. Runs with
+   * `WITH_CI` then merge a head only once `finishChecks` passed its check.
+   */
+  function githubCi() {
+    world.github.ci = async (sha) => (await githubMergeTree(fixture, 'refs/heads/main', sha)) === undefined ? undefined : [{ name: 'ci', status: 'in_progress' }];
+  }
+  /** The sync run's inputs for a repository with CI: a head merges only once its check passed. */
+  const WITH_CI = { MDBISYNC_MERGE_WITHOUT_CHECKS: 'false', MDBISYNC_MERGE_GRACE_SECONDS: '20' };
+  /** CI finishes, passing, on the open sync pull request's head, when a check runs there. */
+  async function finishChecks() {
+    if (openPullRequests().length === 0) return;
+    const head = await rev(SYNC_BRANCH);
+    if ((world.github.checks?.get(head)?.length ?? 0) > 0) checksOn(head, [{ name: 'ci', status: 'completed', conclusion: 'success' }]);
+  }
 
   /** I3: every commit the tracked branch gained is a two-parent merge whose second parent was a head of the sync branch. */
   async function assertTrackedHistory() {
@@ -175,6 +221,13 @@ export function pullRequestHarness() {
     const base = await rev('refs/heads/main');
     const blob = await fixture.remote.text(['hash-object', '-w', '--stdin'], { input: content });
     start = await commitFile(base, path, blob);
+    await fixture.remote.run(['update-ref', 'refs/heads/main', start, base]);
+  }
+
+  /** Removes `path` from the tracked branch, as a person's commit there. */
+  async function gitRemove(path: string) {
+    const base = await rev('refs/heads/main');
+    start = await commitFile(base, path, null);
     await fixture.remote.run(['update-ref', 'refs/heads/main', start, base]);
   }
 
@@ -295,11 +348,11 @@ export function pullRequestHarness() {
     }
   }
 
-  /** Commits `text` at `path` on `ref`; with `other`, as a merge whose second parent is `other`, as anyone who may push there could. */
-  async function editRef(ref: string, path: string, text: string, message = 'Edit', other?: string): Promise<string> {
+  /** Commits `text` at `path` on `ref`; with `other`, as a merge whose second parent is `other`, as anyone who may push there could; as `identity` when given. */
+  async function editRef(ref: string, path: string, text: string, message = 'Edit', other?: string, identity?: { name: string; email: string }): Promise<string> {
     const base = await rev(ref);
     const blob = await fixture.remote.text(['hash-object', '-w', '--stdin'], { input: text });
-    const commit = await commitFile(base, path, blob, other, message);
+    const commit = await commitFile(base, path, blob, other, message, undefined, identity);
     await fixture.remote.run(['update-ref', ref, commit, base]);
     if (ref === SYNC_BRANCH || ref === SUSPENDED) syncValues.push(commit);
     else if (ref === 'refs/heads/main') start = commit;
@@ -363,9 +416,9 @@ export function pullRequestHarness() {
   };
 
   /** A commit on `base` with one file replaced (in `mode`), made on the bare remote; a merge when `other` is a second parent. */
-  async function commitFile(base: string, path: string, blob: string | null, other?: string, message = 'Edit', mode = '100644'): Promise<string> {
+  async function commitFile(base: string, path: string, blob: string | null, other?: string, message = 'Edit', mode = '100644', identity = { name: 'a', email: 'a@example.com' }): Promise<string> {
     const index = join(fixture.root, 'scratch.index');
-    const env = { GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: 'a', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_COMMITTER_NAME: 'a', GIT_COMMITTER_EMAIL: 'a@example.com' };
+    const env = { GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email };
     await fixture.remote.run(['read-tree', base], { env });
     // The bare remote has no work tree: a zero mode removes the entry.
     if (blob === null) await fixture.remote.run(['update-index', '--index-info'], { env, input: `0 ${'0'.repeat(40)}\t${path}\n` });
@@ -378,6 +431,8 @@ export function pullRequestHarness() {
     get world() { return world; },
     get fetchOverride() { return fetchOverride; },
     set fetchOverride(value: typeof fetchOverride) { fetchOverride = value; },
+    get overrideKeepsWritesCheck() { return overrideKeepsWritesCheck; },
+    set overrideKeepsWritesCheck(value: boolean) { overrideKeepsWritesCheck = value; },
     get concurrentMove() { return concurrentMove; },
     set concurrentMove(value: typeof concurrentMove) { concurrentMove = value; },
     get concurrentSyncMove() { return concurrentSyncMove; },
@@ -387,6 +442,8 @@ export function pullRequestHarness() {
     get start() { return start; },
     set start(value: typeof start) { start = value; },
     get syncValues() { return syncValues; },
+    /** The engine's own clone, where each run works. */
+    get cwd() { return cwd; },
     get normalValues() { return normalValues; },
     githubRequests,
     cli,
@@ -401,6 +458,7 @@ export function pullRequestHarness() {
     commentsOf,
     openPullRequests,
     gitEdit,
+    gitRemove,
     SUSPENDED,
     FAILED,
     PASSED,
@@ -424,6 +482,10 @@ export function pullRequestHarness() {
     settle,
     assertOneConflict,
     isAncestorOn,
+    mergeBases,
+    githubCi,
+    WITH_CI,
+    finishChecks,
     pendingBranchEdit,
     RULE_TEXT,
     ruleBlocks,

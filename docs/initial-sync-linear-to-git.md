@@ -44,7 +44,8 @@ Linear equal to git and moves Linear-only documents to Linear's trash.
 
 Run the initial sync workflow from the Actions tab with `direction:
 linear-to-git` and **confirm** unchecked. It writes nothing to git or Linear.
-Its job summary lists, by path and never with document content:
+Its job summary lists the changes by path and omits document content.
+Paths, Linear names and document IDs appear as inline code.
 
 | Table | What it means |
 | --- | --- |
@@ -58,18 +59,21 @@ With [`create-projects`](configuration.md#action-inputs) enabled, the dry run al
 projects. Each starts empty, so review which files the pull request would remove from those folders.
 
 When the repository has security hooks (marked `alias: security`), the dry
-run shows them the title of each document without a file, as a confirmed
-run does. A document whose title they reject is listed under **Left out**
-with `security-hook` at a name made from its id (`<folder>/<document id>.md`),
-never under its title. With `security-step`, the stage step stages these
-titles and the apply step lists the plan; a title the hooks step did not
+run screens titles for new paths. It sends the document's title and its
+ancestors' titles one per line. A folder already in git needs no folder-name
+check during the dry run. When the confirmed run plans a new README, it
+checks the page title before importing the README or its descendants. Affected documents are listed under **Left out** with
+`security-hook` at names made from their IDs (`<folder>/<document id>.md`).
+With `security-step`, the stage step stages these titles and the apply step
+lists the plan; a title the hooks step did not
 answer is listed the same way, with `security-unchecked`. Like a confirmed
-run, a dry run with security hooks and new documents needs pre-commit on
+run, a dry run that screens new paths needs pre-commit on
 `PATH`; the workflow template installs it.
 
 Read the **Remove** table carefully. If a file there should stay, create its
-document in Linear, titled with the file's path below its mapped folder
-without `.md`, and run the dry run again.
+document in Linear under pages titled as its folders below the mapped
+folder, with the file name without `.md` as its title
+([file names for titles](#file-names-for-titles)), and run the dry run again.
 
 ## Step 2: confirmed run
 
@@ -82,7 +86,8 @@ What it writes to git:
   document are removed, except annotation `README.md` files;
 - images and other files a document embeds from Linear are downloaded into
   the `assets/` folder beside it, named by their content's SHA-256 hash
-  (`assets/<hash>.png`), and linked relatively. A file the tracked text
+  (`assets/<hash>.png`, or `assets/<hash>-1.png` when that name is taken),
+  and linked relatively. A file the tracked text
   already links, or such a capture already in that `assets/` folder, is linked
   instead of copied; another file with the same content never is, so a
   document never comes to link a file its text did not name. The repository's `.gitattributes` decides whether a file
@@ -103,8 +108,11 @@ What it writes to git:
   `ids` state ref does not name the document, or an earlier recovery found its
   provenance unknown), a plain link that Linear's text holds as a repository
   path counts as a Linear member's: its file is never uploaded from that
-  document. Links Linear holds as uploads are not affected. Write the link as
-  an image to share the file;
+  document. So does a link of the file's text that a capture or an initial
+  sync from Linear added: an upload with that file's bytes is kept as its own
+  copy in `assets/`, not linked to the file, and a file that keeps its text
+  keeps that link from uploading the file. Other links Linear holds as
+  uploads are not affected. Write the link as an image to share the file;
 - state refs (under `refs/mdbisync/` by default) that tie each file to its
   document, and
   the sync branch (`mdbisync/linear` by default) with one commit on top of the
@@ -115,20 +123,36 @@ What it writes to git:
 
 When the repository has security hooks (marked `alias: security`), they
 check each document's text with the files it embeds before anything is
-pushed. They check the title of each document without a file first: one
-they reject is left out under a name made from its id
-(`<folder>/<document id>.md`), never under its title. A link to another new document becomes a relative link to its
-file; when that document is left out, the link stays its Linear URL, and
-the documents that link to it are checked again with that text. Without
+pushed. They screen titles for new paths before checking document text,
+using the same title chain as the dry run. Documents whose paths are held
+appear under names made from their IDs (`<folder>/<document id>.md`).
+A link to another new document becomes a relative link to its file. When
+that document is left out, the link stays its Linear URL, and documents
+that link to it are checked again with that text. Without
 the hooks, Linear's content reaches git unchecked, and the run's summary
 says so.
 
 ### File names for titles
 
-A document's title is its path below the mapped folder: the document
-`guides/install` in a project mapped to `notes/` becomes
-`notes/guides/install.md`. Characters a file name cannot hold are
-percent-encoded (`Q3: plans?` becomes `Q3%3A plans%3F.md`), and a name that
+A document's title is its file name below the mapped folder, and a document
+under another page goes in that page's folder: in a project mapped to
+`notes/`, `install` under the page `guides` becomes
+`notes/guides/install.md`, and the text of the page `guides` becomes that
+folder's `notes/guides/README.md`. A `/` in a title is part of the name: the
+top-level document `guides/install` becomes `notes/guides%2Finstall.md`. A page whose text is only its title
+as a heading keeps no file: its folder holds its pages. Pages are placed by
+the rule the sync uses afterwards, so the first sync after the import moves
+nothing ([folder mapping](usage.md#folder-mapping)). When git already holds the
+file `notes/guides.md` or the folder `notes/guides/`, the page keeps it. The
+dry run reads no texts, so it does not count a `README.md` of a folder git
+already holds among the new files. Of two pages with one title, the second
+gets a suffixed folder, and its pages go in it; so does a page whose
+folder name is a file git holds. A folder's `README.md` and
+the file beside it (`notes/guides.md`) are its page's alone: another
+document of that name, a page titled `README` under it included, gets a
+suffixed name. A new page under a page that changed during the run waits
+with it, and is left out as changed during the run. Characters a file name cannot hold, `/` included, are
+percent-encoded (`Q3: plans?` becomes `Q3%3A plans%3F.md`, `ops/runbook` becomes `ops%2Frunbook.md`), and a name that
 would land on another file gets a short suffix made from the document's id.
 The title in Linear stays as it is. The full rule, the same one the sync uses
 afterwards, is in [usage.md](usage.md#file-names-for-titles).

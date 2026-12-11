@@ -17,7 +17,7 @@ export const LINT_RULES = {
   'table-quote-cell': 'A table body cell starting with > becomes a quote, and Linear drops the >; a cell starting with >> can take the rows and text below it into the cell. Run fix to write it as \\>, or put a backslash before the > yourself.',
   'image-in-link': 'The link around an image is dropped.',
   'content-too-long': "This document exceeds Linear's 250,000-character content limit. Linear refuses the whole document, so the sync leaves the file out until it fits. The author must decide how to shorten or split it.",
-  'markdown-complexity': 'Markdown trees over 128 levels deep or 500,000 nodes are rejected, as are tables whose short rows, padded to the header width, would add over 250,000 characters or take the tree over that node limit, reference links whose destinations, each written in full, would take the text over 250,000 characters, paragraphs whose inline syntax, or whose many lines continued without their quote or list prefix, would take too long to parse, long chains of tables that each end at a line without a pipe right above the next table, and paragraphs with many space references (`&#32;`) where one of them cannot become a space.',
+  'markdown-complexity': 'Markdown trees over 128 levels deep or 500,000 nodes are rejected, as are tables whose short rows, padded to the header width, would add over 250,000 characters or take the tree over that node limit, reference links whose destinations, each written in full, would take the text over 250,000 characters, paragraphs whose inline syntax, or whose many lines continued without their quote or list prefix, would take too long to parse, long chains of tables that each end at a line without a pipe right above the next table, nested lists that take too much work to format with reference links, and paragraphs with many space references (`&#32;`) where one of them cannot become a space.',
   'duplicate-title': 'Two or more files map to one document title.',
   'table-alignment': 'Table column alignment is dropped. Remove the colons from the separator row to accept that.',
   'link-scheme': 'Links must use http, https, mailto, a path or a fragment. Change the destination, or write the address as inline code.',
@@ -34,7 +34,7 @@ export const LINT_RULES = {
   'tab-reference-layout': 'Linear writes tab character references as literal tabs. Fix leaves this document as-is because a tab would change how Markdown reads it. Reword the text or use ordinary spacing.',
   'space-reference-edge': 'Linear stores a space character reference at the start or end of a paragraph, heading or list item as a space, and drops that space the next time the document is written, so no form of this text stays the same in Linear. Fix leaves this document as-is. Remove the reference, or keep the space inside the text.',
   'git-conflict-marker': 'Git conflict marker lines are rewritten as headings, quotes or collapsible sections. Resolve the conflict.',
-  'section-opener': 'A line starting with >>> opens a collapsible section in Linear, which fix cannot write here: a section line without a title would open a section inside another one, or a >>> line without a title follows a +++ line that closed its sections, or a ++++ line, code or HTML would take in a closing line. Close a >>> section with a >>> line and a +++ section with a +++ line, or start the line with \\>.',
+  'section-opener': 'A line starting with >>> opens a collapsible section in Linear, which fix cannot write here: a section line without a title would open a section inside another one, or a >>> line without a title follows a +++ line that closed its sections, or a ++++ line, code or HTML would take in a closing line, or two >>> lines start on one line (>>> >>> Notes). Close a >>> section with a >>> line and a +++ section with a +++ line, or start the line with \\>.',
   'url-in-html': 'A URL inside raw HTML is turned into a Markdown link.',
   'unplaced-link': 'A web address Markdown finds inside other text, such as "www.example.com" in quotes, cannot be matched to its text in the source, for example because an escape or a character reference spells it, so fix cannot write it as a link. Write it in angle brackets or as a link.',
   'list-after-item-text': 'In a list item, Linear writes a list on the line right below the text or the list of another kind before it. When its first item is empty, starts with a list, or is numbered other than 1, Markdown reads that marker as part of the text above. Start the list with an item of text, numbered 1 in a numbered list.',
@@ -51,6 +51,71 @@ export const LINT_RULES = {
 } as const;
 
 export type LintRule = keyof typeof LINT_RULES;
+
+/**
+ * Whether a rule's finding holds its file back from Linear in the sync.
+ * A rule blocks when Linear refuses the document, or would move, drop or
+ * split its text: a lost URL, a split table row, text moving out of a list
+ * item or into a collapsible section; or when Linear shows the text
+ * differently while its export writes the same Markdown, so the change never
+ * comes back (a table cell's `#` as a heading, tildes around a subscript
+ * that the sync reads as the same Markdown in Linear's escaped form). It does not block when only
+ * formatting is lost and the text stays where it was, or when Linear's own
+ * export writes the construct: the sync writes such a file, and the loss
+ * comes back from Linear as a change in the sync pull request.
+ * `test/format/blocking.test.ts` holds each rule's evidence from the
+ * fixture bank's recorded Linear forms.
+ */
+export const LINT_RULE_BLOCKS: { readonly [R in LintRule]: boolean } = {
+  footnote: true,
+  subscript: true,
+  'table-escaped-pipe': true,
+  'table-hash-cell': true,
+  'table-list-cell': false,
+  'table-quote-cell': false,
+  'image-in-link': true,
+  'content-too-long': true,
+  'markdown-complexity': true,
+  'duplicate-title': true,
+  'table-alignment': false,
+  'link-scheme': true,
+  'link-without-text': true,
+  'link-title': false,
+  'image-title': false,
+  'code-in-emphasis': false,
+  'hard-break-backslash': false,
+  'setext-heading-lines': false,
+  'table-header-pipe': false,
+  'code-span-padding': false,
+  'hard-break-in-heading': false,
+  'number-paragraph': false,
+  'tab-reference-layout': false,
+  'space-reference-edge': false,
+  'git-conflict-marker': true,
+  'section-opener': true,
+  'url-in-html': true,
+  'unplaced-link': false,
+  'list-after-item-text': false,
+  'list-number-too-long': false,
+  'block-first-in-list-item': true,
+  'section-marker-text': true,
+  'plus-line-in-item': true,
+  'tab-indentation': true,
+  'ordered-task-list': false,
+  'image-not-in-repository': true,
+  'image-file-missing': true,
+  'upload-file-refused': false,
+  'document-in-assets-folder': true,
+};
+
+/**
+ * Rules whose construct Linear's export never holds: Linear drops the
+ * formatting, so a version with one was never what Linear held. Releases
+ * before 1.0.2 held a file back for them, and their record of the `linear`
+ * chain can still hold such a version of a file left out; the sync reads it
+ * as left out there (`lintRecorded`), so the file is written now.
+ */
+export const NOT_IN_LINEAR_EXPORT: ReadonlySet<LintRule> = new Set<LintRule>(['code-in-emphasis', 'hard-break-backslash', 'image-title', 'link-title', 'ordered-task-list', 'table-alignment']);
 
 /**
  * Warnings: text that may read differently from what its author meant, which
@@ -76,20 +141,18 @@ export interface Warning {
 /**
  * Rules whose construct `fix` rewrites into Linear's form without changing
  * what the Markdown says: `lint` reports them until it has, and neither
- * `fixText` nor the `fix` command stops at them. The sync still leaves such
- * a file out until it is fixed. A backslash line break becomes a two-space
- * break, which Linear keeps; where that would change the document (a break
- * in a heading, which `fix` writes on one line, or a line that reads
- * differently without its backslash), `fixText` leaves the text as it is.
- * A `>` that starts a table body cell gets a backslash, the form Linear
- * writes for that text; lint's FIX_ONLY_RULES lets the sync send such a
- * file as it is, since Linear's own export can hold it. A link without
+ * `fixText` nor the `fix` command stops at them. Whether the sync writes
+ * such a file before it is fixed is the rule's LINT_RULE_BLOCKS flag. A
+ * backslash line break becomes a two-space break, which Linear keeps; where
+ * that would change the document (a break in a heading, which `fix` writes
+ * on one line, or a line that reads differently without its backslash),
+ * `fixText` leaves the text as it is. A `>` that starts a table body cell
+ * gets a backslash, the form Linear writes for that text. A link without
  * text gets its URL as the text; one without a URL stays with its author.
  * A line of plus signs with text right after them that Linear would read
- * as a section's title gets a backslash (`\+++Plan`); the sync leaves it
- * out until then. A lone `+` right below an item's first line gets a
- * no-break space after it, and the indentation a tab takes in the Markdown
- * structure is written with spaces; the sync leaves those out until then too.
+ * as a section's title gets a backslash (`\+++Plan`). A lone `+` right
+ * below an item's first line gets a no-break space after it, and the
+ * indentation a tab takes in the Markdown structure is written with spaces.
  */
 export const FIXED_RULES: ReadonlySet<LintRule> = new Set<LintRule>(['hard-break-backslash', 'link-without-text', 'plus-line-in-item', 'section-marker-text', 'tab-indentation', 'table-quote-cell']);
 

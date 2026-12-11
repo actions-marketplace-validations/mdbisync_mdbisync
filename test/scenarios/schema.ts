@@ -30,7 +30,7 @@ export const operationArguments: Record<string, readonly string[]> = {
   "fault.stale-lease": ["ref"],
   "fault.upload-error": [],
   "fault.write-error": ["variants"],
-  "git.add": ["bypassHook", "fixture", "path"],
+  "git.add": ["bypassHook", "fixture", "path", "target"],
   "git.add-footnote": ["bypassHook"],
   "git.annotation": ["project"],
   "git.ci-fix": ["fixes", "target"],
@@ -49,7 +49,7 @@ export const operationArguments: Record<string, readonly string[]> = {
   "git.image-add": ["documents", "storage"],
   "git.image-change": ["samePath"],
   "git.init-files": [],
-  "git.move": ["destination"],
+  "git.move": ["destination", "target"],
   "git.move-folder": ["documents"],
   "git.move-rewrite": ["rewriteFraction"],
   "git.open-pr": ["fixture", "workflows"],
@@ -64,14 +64,17 @@ export const operationArguments: Record<string, readonly string[]> = {
   "linear.await-typed-image": ["actor", "timeoutSeconds"],
   "linear.conflict-again": ["actor"],
   "linear.create": ["actor", "characters", "fixture", "title"],
+  "linear.create-page": ["actor", "target"],
   "linear.delete-permanently": ["actor", "fixture"],
   "linear.edit": ["actor", "fixture", "target"],
   "linear.edit-inside-markers": ["actor"],
   "linear.edit-many": ["actor", "documents", "teams"],
-  "linear.image-add": ["actor"],
+  "linear.image-add": ["actor", "target", "fixture"],
   "linear.image-path": ["actor", "target"],
   "linear.inspect-image-repair": ["actor"],
+  "linear.edit-parent": ["actor", "target"],
   "linear.metadata": ["actor", "variants"],
+  "linear.move-page": ["actor", "parent", "target"],
   "linear.move-project": ["actor", "project"],
   "linear.out-of-scope": ["actor", "variants"],
   "linear.remove-image": ["actor"],
@@ -80,9 +83,10 @@ export const operationArguments: Record<string, readonly string[]> = {
   "linear.rename": ["actor", "target", "title"],
   "linear.repeated-edit": ["actor", "count"],
   "linear.resolve": ["actor"],
-  "linear.restore": ["actor", "fixture"],
+  "linear.restore": ["actor", "fixture", "target"],
   "linear.rich-edit": ["actor", "constructs"],
-  "linear.trash": ["actor"],
+  "linear.trash": ["actor", "target"],
+  "merge.format-problems": [],
   "merge.pull-request": ["actor"],
   "run.burst": ["durationSeconds", "gitPushesPerMinute", "linearEditsPerMinute"],
   "run.capture": [],
@@ -100,6 +104,7 @@ export const operationArguments: Record<string, readonly string[]> = {
   "run.soak": ["actors", "drainSyncs", "durationSeconds", "invariantIntervalSeconds", "randomSeed", "scheduleSeconds", "serverErrorTicks", "serverErrorTotal"],
   "run.sync": ["mergeGraceSeconds", "wait", "checkDeadlineMinutes"],
   "run.token-lifecycle": ["outcomes"],
+  "run.upgrade": [],
   "run.workflow": ["command", "confirm", "direction", "event"],
   "run.workflow-parallel": ["events", "replacePending"],
   "ui.assert-dom": ["actor"],
@@ -142,7 +147,7 @@ function list(value: unknown): asserts value is unknown[] {
   assert.ok(Array.isArray(value) && value.length > 0, 'expected nonempty array');
 }
 
-const stringArguments = new Set('actor checkpoint command construct destination direction event fixture group imageUrl input missing name lane operation path project ref scope service source storage target title'.split(' '));
+const stringArguments = new Set('actor checkpoint command construct destination direction event fixture group imageUrl input missing name lane operation parent path project ref scope service source storage target title'.split(' '));
 const booleanArguments = new Set('reset flaky document allFiles bypassHook compareGolden concurrencyGroup confirm coverAllConstructs includeEndpointLimits linearFormat mergeCommits replacePending samePath scheduled valid wait workflows'.split(' '));
 const numericArguments = new Set('minutes checkDeadlineMinutes characters cleanEdits conflictingDocuments count documents drainSyncs durationSeconds gitPushesPerMinute invariantIntervalSeconds linearEditsPerMinute mergeGraceSeconds passes randomSeed remaining requestNumber requireIdleSeconds retryAfterSeconds rewriteFraction sampleCount scheduleSeconds serverErrorTicks serverErrorTotal stopAfterDocuments teams timeoutSeconds times typingSeconds'.split(' '));
 const arrayArguments = new Set('actors constructs events fixes measure names orderings outcomes sources variants'.split(' '));
@@ -152,6 +157,8 @@ const requiredArguments: Record<string, string[]> = {
     'run.workflow': ['event'],
     'git.move': ['destination'],
     'linear.rename': ['title'],
+    'linear.move-page': ['parent'],
+    'linear.edit-parent': ['target'],
     'fault.pause': ['checkpoint'],
     'kill.engine': ['checkpoint'],
     'ui.verify-editor': ['requireIdleSeconds'],
@@ -179,6 +186,7 @@ function validateArguments(kind: string, action: string, args: ObjectValue): voi
     } else assert.fail(`unknown argument ${key}`);
   }
   for (const field of requiredArguments[`${kind}.${action}`] ?? []) assert.ok(Object.hasOwn(args, field), `missing argument ${field}`);
+  if (kind === 'linear' && action === 'image-add' && args.fixture !== undefined) oneOf(args.fixture, ['bmp'], 'image fixture');
   if (kind === 'fault' && action === 'checks') {
     oneOf(args.status, ['pending', 'passed', 'failed'], 'check status');
     assert.ok(!(args.flaky === true && args.document === true), 'check fixture modes are mutually exclusive');
@@ -224,7 +232,16 @@ export function validateScenario(value: unknown, filename: string): void {
   oneOf(value.slice, ['mini', 'bank', 'mid', 'full'], 'slice');
   oneOf(value.mode, ['local', 'actions', 'ui'], 'mode');
   object(value.setup);
-  keys(value.setup, ['state', 'fixtures', 'teamZoneLock']);
+  keys(value.setup, ['state', 'fixtures', 'teamZoneLock'], ['mergeGraceSeconds']);
+  if (value.setup.mergeGraceSeconds !== undefined) {
+    // The action's merge-grace-seconds input, written into the run's rendered sync workflow.
+    assert.equal(value.mode, 'actions', 'mergeGraceSeconds needs actions mode');
+    // A timed soak syncs only on the shared scheduled workflow, which keeps the action's default.
+    const soak = Array.isArray(value.steps) && value.steps.some((step) => (step as { kind?: unknown }).kind === 'run' && (step as { action?: unknown }).action === 'soak');
+    assert.ok(!soak, 'mergeGraceSeconds does not reach scheduled-only syncs');
+    const grace = value.setup.mergeGraceSeconds;
+    assert.ok(Number.isInteger(grace) && (grace as number) >= 0 && (grace as number) <= 120, 'mergeGraceSeconds must be an integer from 0 to 120');
+  }
   oneOf(value.setup.state, states, 'setup state');
   assert.equal(typeof value.setup.teamZoneLock, 'boolean');
   list(value.setup.fixtures);

@@ -9,7 +9,7 @@ import { fakeFetch, fakeWorld, GITHUB_API, LINEAR_API, type FakeWorld } from '..
 import { Git } from '../../../src/state/index.ts';
 import { pathWithoutGitLfs } from '../../../src/state/test-helpers.ts';
 import { countAppRequest, withAppRequests } from './app-reads.ts';
-import { budgetHolds, reportedConflictNotices, reportedHoldChanges, compare, firstDifference, gitLinks, pathFitsTitle, sameAsFile, scanCanaries, bodyOf, titleOf } from './checks.ts';
+import { budgetHolds, reportedConflictNotices, reportedHoldChanges, reportedHoldRereads, compare, firstDifference, formattingLinearDrops, gitLinks, pathFitsTitle, sameAsFile, scanCanaries, bodyOf, titleOf } from './checks.ts';
 import type { TestConfig } from './config.ts';
 import { loadTestConfig, parseEnvFile, parseRepoUrl } from './config.ts';
 import { Governor } from './governor.ts';
@@ -165,7 +165,8 @@ describe('check helpers', () => {
     const other = '14dad63bd741';
     assert.equal(pathFitsTitle('Notes: draft?*', 'Notes: draft?*', 'doc-notes'), true, 'a git spelling of the title is kept');
     assert.equal(pathFitsTitle('Notes%3A draft%3F%2A', 'Notes: draft?*', 'doc-notes'), true, 'encoded punctuation');
-    assert.equal(pathFitsTitle('notes/pipe %7C table', 'notes/pipe | table', 'doc-notes'), true, 'encoded in a subfolder of the title');
+    assert.equal(pathFitsTitle('notes%2Fpipe %7C table', 'notes/pipe | table', 'doc-notes'), true, 'a `/` encoded in the one name');
+    assert.equal(pathFitsTitle('notes/pipe %7C table', 'notes/pipe | table', 'doc-notes'), false, 'a `/` names no folder');
     assert.equal(pathFitsTitle('trailing dot%2E', 'trailing dot.', 'doc-notes'), true);
     assert.equal(pathFitsTitle(`Notes%3A draft%3F%2A~${own}`, 'Notes: draft?*', 'doc-notes'), true, 'a collision name');
     assert.equal(pathFitsTitle(`Notes%3A draft%3F%2A~${own}-2`, 'Notes: draft?*', 'doc-notes'), true, 'a collision name with a numeric suffix');
@@ -179,9 +180,9 @@ describe('check helpers', () => {
     assert.equal(pathFitsTitle('Q3%3A goals', 'Q3%3A goals extra', 'doc-notes'), false);
     assert.equal(pathFitsTitle(`Notes%3A draft%3F%2A~${other}`, 'Notes: draft?*', 'doc-notes'), false, "another document's collision suffix");
     assert.equal(pathFitsTitle(`Notes%3A draft%3F%2A~${own}-01`, 'Notes: draft?*', 'doc-notes'), true, 'any digits the rule keeps');
-    // Two segments of 100 bytes flatten to 203: 40 characters, `~` and SHA-256('a' x 100 + '/' + 'b' x 100), then the id suffix.
+    // Encoded, the name is 203 bytes: 40 characters, `~` and SHA-256('a' x 100 + '/' + 'b' x 100), then the id suffix.
     const long = `${'a'.repeat(100)}/${'b'.repeat(100)}`;
-    assert.equal(pathFitsTitle(long, long, 'doc-notes'), true, 'each segment is short enough');
+    assert.equal(pathFitsTitle(`${'a'.repeat(40)}~68aff0810e4c7b11`, long, 'doc-notes'), true, 'a long name is cut');
     assert.equal(pathFitsTitle(`${'a'.repeat(40)}~68aff0810e4c7b11~${own}`, long, 'doc-notes'), true, 'a long collision name');
     assert.equal(pathFitsTitle(`${'a'.repeat(100)}%2F${'b'.repeat(100)}~${own}`, long, 'doc-notes'), false, 'an uncut long collision name');
     assert.equal(pathFitsTitle(`Notes%3A draft%3F%2A~${own}-`, 'Notes: draft?*', 'doc-notes'), false);
@@ -204,6 +205,14 @@ describe('check helpers', () => {
     const stored = '| Step | State |\n| -- | -- |\n| Draft  | tbd |';
     assert.equal(sameAsFile('| Step | State |\n| -- | -- |\n| Draft | tbd |\n', stored, 'eng/plan.md', sides), true);
     assert.equal(sameAsFile('| Step | State |\n| -- | -- |\n| Drafted | tbd |\n', stored, 'eng/plan.md', sides), false, 'a real body difference still fails I1');
+  });
+
+  it('a document that differs from its file only by formatting Linear drops holds the file until the sync pull request brings that back (I1)', () => {
+    const sides = { hashes: new Map(), uploadsByHash: new Map() };
+    const file = '| Step | State |\n| :-- | --: |\n| Draft | tbd |\n';
+    assert.equal(formattingLinearDrops(file, '| Step | State |\n| -- | -- |\n| Draft | tbd |', 'eng/plan.md', sides), true);
+    assert.equal(formattingLinearDrops(file, '| Step | State |\n| -- | -- |\n| Drafted | tbd |', 'eng/plan.md', sides), false, 'a real body difference still fails I1');
+    assert.equal(formattingLinearDrops('| Step | State |\n| -- | -- |\n| Draft | tbd |\n', '| Step | State |\n| -- | -- |\n| Draft | tbd |', 'eng/plan.md', sides), false, 'only a file with a construct Linear drops');
   });
 
   it('find canaries without quoting the text around them', () => {
@@ -259,6 +268,10 @@ describe('check helpers', () => {
   it('allows I9 2 more requests per document whose suspended mark or comment changed', () => {
     assert.ok(budgetHolds(105, 0, 1, 50));
     assert.ok(!budgetHolds(106, 0, 1, 50));
+    // The marks step's read of its documents again: one request per run that has it.
+    assert.ok(budgetHolds(106, 0, 1, 50, 0, 1));
+    assert.ok(!budgetHolds(107, 0, 1, 50, 0, 1));
+    assert.equal(reportedHoldRereads([{ pullRequest: { holdMarks: { set: [] } } }, { pullRequest: {} }, null]), 1);
     const reports = [
       { pullRequest: { holdMarks: { set: ['a.md', 'b.md'], updated: ['c.md'], cleared: [], deferred: 3, removed: ['d.md'] } } },
       { pullRequest: null },
@@ -337,6 +350,16 @@ describe('reports', () => {
     assert.match(markdown, /\| 1 \| 0 \| 1 \| 1 \| 0 \|/);
     assert.match(markdown, /ui \\\| browser/);
     assert.match(markdown, /remove them from the list\): L2-01/);
+  });
+
+  it('names failed setup initial syncs in the report and evidence summary', () => {
+    const withFailedSetup = {
+      ...report,
+      results: [...report.results, result('L2-02', 'env-blocked', { setupInitialSyncFailed: true })],
+    };
+    for (const rendered of [renderRunMarkdown(withFailedSetup), evidenceSummary(withFailedSetup)]) {
+      assert.match(rendered, /Setup initial sync failures \(fail the run\): L2-02\./);
+    }
   });
 
   it('rewrite the status page from the latest result of each scenario, keeping other sections', () => {
@@ -640,6 +663,83 @@ describe('sweeper', () => {
     const left = (await bare.text(['for-each-ref', '--format=%(refname)'])).split('\n').sort();
     assert.deepEqual(left, ['refs/heads/main', 'refs/heads/t/222222/main', 'refs/heads/t/333333/main']);
     live.done();
+  });
+
+  it('leaves an unregistered run\'s pages together while any of them is young', async () => {
+    const root = fresh('sweep-');
+    const remote = join(root, 'sandbox.git');
+    const identity = { GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' };
+    await new Git(root, identity).run(['init', '--quiet', '--bare', '--initial-branch=main', remote]);
+    const bare = new Git(remote, identity);
+    const tree = (await bare.text(['hash-object', '-t', 'tree', '-w', '--stdin'], { input: '' })).trim();
+    await bare.run(['update-ref', 'refs/heads/main', (await bare.text(['commit-tree', tree, '-m', 'x'])).trim()]);
+    const stateDir = join(root, 'state');
+    const sandbox = new Sandbox({ url: remote, token: 'unused', stateDir, runId: 'sweep0' });
+    await sandbox.refreshCache();
+    const old = new Date(0).toISOString();
+    const archived: string[] = [];
+    const deleted: string[] = [];
+    const report = await sweep({
+      sandbox,
+      rest: { pullRequests: async () => [], closePullRequest: async () => {} } as never,
+      world: {
+        runProjects: async () => [{ id: 'p4', name: 'Field notes 444444', createdAt: old, runId: '444444' }],
+        deleteProject: async (project: { name: string }) => void deleted.push(project.name),
+        // The run page is old, a page below it was made just now.
+        runTeamDocuments: async () => [
+          { id: 'root', title: '444444', projectId: null, createdAt: old, runId: '444444' },
+          { id: 'page', title: 'notes', projectId: null, createdAt: new Date().toISOString(), runId: '444444' },
+        ],
+        archiveRunTeamDocuments: async (documents: Array<{ id: string }>) => {
+          archived.push(...documents.map((document) => document.id));
+          return documents.length;
+        },
+      } as never,
+      teamIds: ['team-1'],
+    }, stateDir);
+    assert.deepEqual(report.errors, []);
+    assert.deepEqual(archived, []);
+    // Its project is the evidence a later sweep finds the run page by.
+    assert.deepEqual(deleted, []);
+  });
+
+  it('keeps a run\'s refs and projects when its team-zone pages could not be archived or listed', async () => {
+    const root = fresh('sweep-');
+    const remote = join(root, 'sandbox.git');
+    const identity = { GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' };
+    await new Git(root, identity).run(['init', '--quiet', '--bare', '--initial-branch=main', remote]);
+    const bare = new Git(remote, identity);
+    const tree = (await bare.text(['hash-object', '-t', 'tree', '-w', '--stdin'], { input: '' })).trim();
+    const commit = (await bare.text(['commit-tree', tree, '-m', 'x'])).trim();
+    for (const ref of ['refs/heads/main', 'refs/heads/t/111111/main']) await bare.run(['update-ref', ref, commit]);
+    const stateDir = join(root, 'state');
+    // A run of this host whose process died, and whose bare-id run page is only known through its refs and project.
+    registerRun(stateDir, '111111');
+    writeFileSync(join(stateDir, 'runs', '111111.json'), JSON.stringify({ pid: 2 ** 22 + 12345, host: (await import('node:os')).hostname(), runId: '111111', since: '', heartbeatAt: new Date().toISOString() }));
+    for (const failure of ['archive', 'list'] as const) {
+      const sandbox = new Sandbox({ url: remote, token: 'unused', stateDir, runId: 'sweep0' });
+      await sandbox.refreshCache();
+      const deleted: string[] = [];
+      const report = await sweep({
+        sandbox,
+        rest: { pullRequests: async () => [], closePullRequest: async () => {} } as never,
+        world: {
+          runProjects: async () => [{ id: 'p1', name: 'Field notes 111111', createdAt: new Date().toISOString(), runId: '111111' }],
+          deleteProject: async (project: { name: string }) => void deleted.push(project.name),
+          runTeamDocuments: async () => {
+            if (failure === 'list') throw new Error('zone unreadable');
+            return [{ id: 'd1', title: '111111', projectId: null, createdAt: new Date().toISOString(), runId: '111111' }];
+          },
+          archiveRunTeamDocuments: async () => { throw new Error('archive failed'); },
+        } as never,
+        teamIds: ['team-1'],
+      }, stateDir);
+      assert.equal(report.errors.length > 0, true, failure);
+      assert.deepEqual(report.removedRefs, [], failure);
+      assert.deepEqual(deleted, [], failure);
+      const left = (await bare.text(['for-each-ref', '--format=%(refname)'])).split('\n').sort();
+      assert.deepEqual(left, ['refs/heads/main', 'refs/heads/t/111111/main'], failure);
+    }
   });
 
 });

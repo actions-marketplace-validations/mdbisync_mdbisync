@@ -34,6 +34,11 @@ export interface LiveWorld {
   githubToken: string;
   /** Known credential values, retained only in memory for output scanning. */
   outputSecrets?: Set<string>;
+  /**
+   * Every Linear token the harness's own app clients minted in this process, kept in memory only. Linear hands
+   * concurrent mints of one app the same token, so these include any earlier token of the app that is still active.
+   */
+  appTokens?: () => readonly string[];
   getGithubToken?: () => Promise<string>;
   githubTokenSource: 'app' | 'host';
   /** The bot login of the App the harness and the workflows authenticate as (`<slug>[bot]`); App tokens only. */
@@ -78,12 +83,16 @@ export interface RunContext {
   checkpoints: CheckpointControl;
   engine: {
     results: EngineResult[];
+    /** The result slot for setup's initial sync while its step is running. */
+    setupInitialSyncIndex?: number;
     /** How many of `results` the setup made; `runs.N` in assertions counts from the scenario's first own run. */
     setupRuns: number;
     pending?: RunningEngine;
     pausedAt?: Checkpoint;
     /** Extra environment for the engine set by faults (test hooks only). */
     env: Record<string, string>;
+    /** The released engine a `title-paths` setup runs until `run.upgrade` (`nesting.ts`). */
+    release?: string;
     /** The LFS proxy a fault put between the engine's clone and the LFS server; closed with the run. */
     lfsProxy?: LfsFaultProxy;
     /** Credentials override set by a credentials fault. */
@@ -126,4 +135,35 @@ export interface RunContext {
 export function nextToken(ctx: RunContext): string {
   ctx.sequence += 1;
   return `${ctx.names.runId}-${String(ctx.sequence).padStart(3, '0')}`;
+}
+
+/**
+ * Every credential of the run, minted GitHub tokens included (they are among the output secrets): what run
+ * evidence masks. A Git `Authorization` header carries a GitHub token as Base64 of `x-access-token:<token>`,
+ * so that form is masked too; for an output secret that is not a GitHub token it is only an unused pattern.
+ */
+export function runSecrets(live: LiveWorld): string[] {
+  return [live.engineApp.clientSecret, ...secretForms([live.githubToken, ...(live.outputSecrets ?? []), ...(live.appTokens?.() ?? [])])].filter((secret) => secret !== '');
+}
+
+/** `secrets` and the forms output may quote them in: a Git credential's Base64 and a private key's escaped breaks and lines. */
+export function secretForms(secrets: readonly string[]): string[] {
+  const tokens = secrets.filter((secret) => secret !== '');
+  const keys = tokens.map((secret) => secret.trim()).filter((secret) => /^-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----\r?\n/.test(secret));
+  const keyForms = keys.flatMap((key) => {
+    const lines = key.split(/\r?\n/);
+    // Error messages may escape the line breaks or quote only a line of key material.
+    const blocks = ['\n', '\r\n', '\\n', '\\r\\n'].flatMap((separator) => {
+      const block = lines.join(separator);
+      return [block, block + separator];
+    });
+    // A very short final Base64 line can occur in unrelated diagnostic text.
+    return [...blocks, ...lines.slice(1, -1).filter((line) => line.length >= 16)];
+  });
+  return [...tokens, ...tokens.map((token) => Buffer.from(`x-access-token:${token}`).toString('base64')), ...keyForms];
+}
+
+/** The run's credentials and the Linear bearer tokens its proxy saw the engine use: what a run's kept output masks. */
+export function evidenceSecrets(ctx: Pick<RunContext, 'live' | 'proxy'>): string[] {
+  return [...(ctx.live === null ? [] : runSecrets(ctx.live)), ...(ctx.proxy?.tokens() ?? [])];
 }

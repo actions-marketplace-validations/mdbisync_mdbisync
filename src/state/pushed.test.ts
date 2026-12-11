@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { PushedKey } from './pushed.ts';
-import { commitIds, readSyncPushed, readWrittenMacs } from './state.ts';
+import { commitIds, LANE_BASES_FILE, readLaneBases, readSyncPushed, readWrittenMacs } from './state.ts';
 import { commitTree } from './objects.ts';
 import { type Fixture, IDENTITY, createFixture } from './test-helpers.ts';
 
@@ -33,6 +33,36 @@ describe('state: signed records of the sync\'s own pushes', () => {
     assert.equal(key.verifiesWritten(path, id, hash, digest, mac.toUpperCase()), false);
   });
 
+  it('authenticates observed digests for the original repository, path and document', () => {
+    const path = 'docs/plan.md';
+    const id = 'plan';
+    const blob = 'a'.repeat(40);
+    const digest = 'a'.repeat(64);
+    const mac = key.observedMac(path, id, blob, digest);
+    assert.equal(key.verifiesObserved(path, id, blob, digest, mac), true);
+    assert.equal(key.verifiesObserved(path, id, blob, digest, undefined), false);
+    assert.equal(key.verifiesObserved(path, id, blob, digest, 42), false);
+    assert.equal(key.verifiesObserved(path, id, 'b'.repeat(40), digest, mac), false);
+    assert.equal(key.verifiesObserved(path, id, blob, 'b'.repeat(64), mac), false);
+    assert.equal(key.verifiesObserved('docs/other.md', id, blob, digest, mac), false);
+    assert.equal(key.verifiesObserved(path, 'other', blob, digest, mac), false);
+    assert.equal(new PushedKey('secret', 'owner/other').verifiesObserved(path, id, blob, digest, mac), false);
+    assert.equal(new PushedKey('another secret', 'owner/repo').verifiesObserved(path, id, blob, digest, mac), false);
+  });
+
+  it('binds capture checkpoints to their message, commit and repository', () => {
+    const parents = ['b'.repeat(40)];
+    const text = 'Capture document ids';
+    const mac = key.idsTrailersMac(head, parents, text);
+    assert.equal(key.verifiesIdsTrailers(head, parents, text, mac), true);
+    assert.equal(key.verifiesIdsTrailers(head, parents, 'Record document ids', mac), false);
+    assert.equal(key.verifiesIdsTrailers('c'.repeat(40), parents, text, mac), false);
+    assert.equal(key.verifiesIdsTrailers(head, [], text, mac), false);
+    assert.equal(key.verifiesObservation(head, parents, text, mac), false);
+    assert.equal(key.verifiesIdsTrailers(head, parents, text, key.observationMac(head, parents, text)), false);
+    assert.equal(new PushedKey('secret', 'owner/other').verifiesIdsTrailers(head, parents, text, mac), false);
+  });
+
   it('refuses a record without its signature, for another head, branch or repository, or under another secret', () => {
     const record = key.record(ref, head);
     assert.equal(key.verified(ref, undefined), undefined);
@@ -44,6 +74,57 @@ describe('state: signed records of the sync\'s own pushes', () => {
     assert.equal(key.verified(ref, { head, mac: `${record.mac.slice(0, 63)}${record.mac.endsWith('0') ? '1' : '0'}` }), undefined);
     assert.equal(key.verified(ref, { head, mac: record.mac.toUpperCase() }), undefined);
     assert.equal(key.verified(ref, { head, mac: 'not hex' }), undefined);
+  });
+
+  it('binds the lane bases to their branch, head, bases and repository', () => {
+    const lane = 'refs/heads/mdbisync/suspended';
+    const bases = { tracked: 'b'.repeat(40), linear: 'c'.repeat(40), view: 'd'.repeat(40) };
+    const record = key.laneBases(lane, head, bases);
+    assert.deepEqual(key.verifiedLaneBases(lane, record), { head, bases });
+    assert.deepEqual(new PushedKey('secret', 'owner/repo').verifiedLaneBases(lane, record), { head, bases });
+    const { view: _view, ...plain } = bases;
+    for (const forged of [
+      { ...record, head: 'e'.repeat(40) },
+      { ...record, bases: { ...bases, linear: 'e'.repeat(40) } },
+      { ...record, bases: { ...bases, tracked: 'e'.repeat(40) } },
+      { ...record, bases: plain },
+      { head, bases },
+      { ...record, mac: record.mac.toUpperCase() },
+    ]) assert.equal(key.verifiedLaneBases(lane, forged), undefined);
+    assert.equal(key.verifiedLaneBases(ref, record), undefined);
+    assert.equal(new PushedKey('secret', 'owner/other').verifiedLaneBases(lane, record), undefined);
+    assert.equal(new PushedKey('other', 'owner/repo').verifiedLaneBases(lane, record), undefined);
+  });
+
+  it('binds a suspension episode to its lane, document and every field, not to its path', () => {
+    const lane = 'refs/heads/mdbisync/suspended';
+    const episode = { noticeId: '0b6f4c1e-8f4c-4c2a-9d7e-2f5a1b3c4d5e', head, pushed: head, pushedMac: 'b'.repeat(64), paths: ['docs/a.md', 'docs/b.png'], checks: ['ci'], timedOut: ['lint'], edited: true as const, editedFiles: ['docs/b.png'] };
+    const mac = key.episodeMac(lane, 'doc-a', episode);
+    assert.match(mac, /^[0-9a-f]{64}$/);
+    assert.equal(key.verifiesEpisode(lane, 'doc-a', { ...episode, mac }), true);
+    assert.equal(new PushedKey('secret', 'owner/repo').verifiesEpisode(lane, 'doc-a', { ...episode, mac }), true);
+    const { timedOut: _timedOut, edited: _edited, editedFiles: _editedFiles, pushedMac: _pushedMac, ...plain } = episode;
+    for (const forged of [
+      { ...episode, noticeId: '1b6f4c1e-8f4c-4c2a-9d7e-2f5a1b3c4d5e' },
+      { ...episode, head: 'c'.repeat(40) },
+      { ...episode, pushed: 'c'.repeat(40) },
+      { ...episode, pushedMac: 'c'.repeat(64) },
+      { ...episode, paths: ['docs/a.md'] },
+      { ...episode, paths: ['docs/b.png', 'docs/a.md'] },
+      { ...episode, checks: ['ci', 'deploy'] },
+      { ...episode, timedOut: [] },
+      { ...episode, editedFiles: [] },
+      plain,
+    ]) assert.equal(key.verifiesEpisode(lane, 'doc-a', { ...forged, mac }), false);
+    for (const value of [undefined, 42, mac.toUpperCase(), 'not hex']) assert.equal(key.verifiesEpisode(lane, 'doc-a', { ...episode, mac: value }), false);
+    assert.equal(key.verifiesEpisode(lane, 'doc-b', { ...episode, mac }), false);
+    assert.equal(key.verifiesEpisode(ref, 'doc-a', { ...episode, mac }), false);
+    assert.equal(new PushedKey('secret', 'owner/other').verifiesEpisode(lane, 'doc-a', { ...episode, mac }), false);
+    assert.equal(new PushedKey('other', 'owner/repo').verifiesEpisode(lane, 'doc-a', { ...episode, mac }), false);
+    // An episode signed without its edit marks does not take them on later.
+    const unmarked = key.episodeMac(lane, 'doc-a', plain);
+    assert.equal(key.verifiesEpisode(lane, 'doc-a', { ...plain, mac: unmarked }), true);
+    assert.equal(key.verifiesEpisode(lane, 'doc-a', { ...plain, edited: true, mac: unmarked }), false);
   });
 
   it('keeps the secret out of its serialized form', () => {
@@ -71,6 +152,25 @@ describe('state: signed records of the sync\'s own pushes', () => {
         assert.equal(key.verified(ref, record), undefined);
       }
       assert.deepEqual(await readSyncPushed(fixture.remote, await stored(JSON.stringify({ head }))), { head });
+    });
+
+    it('keeps the lane bases record when the ids change, and reads one in any other form as none', async () => {
+      const record = key.laneBases('refs/heads/mdbisync/suspended', head, { tracked: 'b'.repeat(40), linear: 'c'.repeat(40) });
+      const signed = await commitIds(fixture.remote, null, new Map(), IDENTITY, { laneBases: record });
+      assert.deepEqual(await readLaneBases(fixture.remote, signed), record);
+      const next = await commitIds(fixture.remote, signed, new Map([['docs/a.md', { id: 'doc-a' }]]), IDENTITY);
+      assert.deepEqual(await readLaneBases(fixture.remote, next), record);
+      const read = (text: string) => commitTree(fixture.remote, { parents: [], base: null, changes: new Map([[LANE_BASES_FILE, text]]), message: 'Record', identity: IDENTITY })
+        .then((commit) => readLaneBases(fixture.remote, commit));
+      for (const text of ['not json', 'null', '[]', JSON.stringify({ ...record, head: 'x' }), JSON.stringify({ ...record, bases: { tracked: 'b'.repeat(40) } }), JSON.stringify({ ...record, bases: { ...record.bases, view: 42 } })]) {
+        assert.equal(await read(text), undefined);
+      }
+      assert.deepEqual(await read(JSON.stringify({ ...record, mac: 42 })), { head: record.head, bases: record.bases });
+      // A file far larger than a record is none, and is not read whole.
+      assert.equal(await read(JSON.stringify({ ...record, padding: 'x'.repeat(8192) })), undefined);
+      const dropped = await commitIds(fixture.remote, next, new Map([['docs/a.md', { id: 'doc-a' }]]), IDENTITY, { laneBases: null });
+      assert.equal(await readLaneBases(fixture.remote, dropped), undefined);
+      assert.equal(await readLaneBases(fixture.remote, null), undefined);
     });
 
     it('reads write receipt signatures in any other form as none, so a resume only compares those documents', async () => {

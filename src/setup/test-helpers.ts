@@ -38,7 +38,11 @@ export interface FakeDocument {
   title: string;
   projectId?: string;
   teamId?: string;
+  /** The parent of a page, always in the same project or team zone. */
+  parentDocumentId?: string;
   createdAt: string;
+  /** Who created it: `integration-one` (the app) for a document the sync created; a person when absent. */
+  creatorId?: string;
   /** Moves forward on every change; `createdAt` when absent. */
   updatedAt?: string;
   icon?: string | null;
@@ -46,6 +50,8 @@ export interface FakeDocument {
   /** In the trash; Linear then sets `archivedAt` too. */
   trashed?: boolean;
   archivedAt?: string;
+  /** The trashed ancestor whose trash archived this page; restoring that ancestor restores it. */
+  archivedWith?: string;
   /**
    * Left out of every `documents(...)` query, even with `includeArchived`,
    * while `document(id:)` still answers for it. Not Linear's measured
@@ -153,6 +159,15 @@ export interface FakeWorld {
     rateLimitPullRequests?: boolean;
     /** Checks by commit; a commit without an entry has none. */
     checks?: Map<string, FakeCheck[]>;
+    /**
+     * The repository's CI, as GitHub runs it for a pull request: asked once
+     * for the checks of a commit that has no entry in `checks`, when they are
+     * first read, it answers the checks GitHub registers for that commit, or
+     * undefined for none, as for a conflicting head. The answer is kept in
+     * `checks` (none as an empty list): GitHub decides when a head is pushed,
+     * and a later move of the base does not start checks on it.
+     */
+    ci?: (sha: string) => Promise<FakeCheck[] | undefined>;
     /** Check runs in the order the world first listed them: a run's id is its place here, from 1. */
     checkRuns?: FakeCheck[];
     /** Each check-run id belongs to exactly one commit, even if fixtures reuse a check object. */
@@ -205,14 +220,17 @@ export interface FakeWorld {
     uploads: FakeUpload[];
     /** Comments on documents, by comment id. */
     comments: Map<string, { documentContentId: string; body: string; resolved?: boolean; userId?: string | null }>;
-    /** Projects removed with `projectDelete`; their documents stay, archived. */
-    deletedProjects?: string[];
+    /** Projects removed with `projectDelete`, in Linear's trash; their documents stay, archived. */
+    deletedProjects?: FakeProject[];
     /**
      * How many of the next team lookups the token sees no team in, as one
      * run against the live service did while every team existed; `Infinity`
      * when the app has no team access at all.
      */
     teamsHidden?: number;
+    /** A field Linear rejects during document validation. */
+    missingDocumentField?: 'Document.team' | 'DocumentFilter.team' | 'DocumentCreateInput.teamId' | 'DocumentUpdateInput.teamId'
+      | 'Document.parentDocument' | 'DocumentCreateInput.parentDocumentId' | 'DocumentUpdateInput.parentDocumentId';
     /**
      * Documents every read leaves out (the listing, reads by id, and
      * `document(id:)`, which answers not found), as a blank answer from
@@ -224,6 +242,8 @@ export interface FakeWorld {
   requests: string[];
   /** Requests that would have changed something on either side. */
   writes: string[];
+  /** Each document update the fake applied: the document and the fields sent. */
+  updates: Array<{ id: string; input: Record<string, unknown> }>;
   /** Tokens minted and revoked. */
   minted: number;
   revoked: number;
@@ -253,9 +273,51 @@ export function fakeWorld(): FakeWorld {
     },
     requests: [],
     writes: [],
+    updates: [],
     minted: 0,
     revoked: 0,
   };
+}
+
+/**
+ * A copy of a world that shares no state with it: its arrays, maps, sets,
+ * buffers, dates and objects are copied, and an object reached twice is
+ * copied once. Functions (the world's hooks) are shared; they hold no state
+ * of their own. Paired with `copyFixture`, it lets a test start from a world
+ * that another test's setup built.
+ */
+export function copyWorld(world: FakeWorld): FakeWorld {
+  const copies = new Map<unknown, unknown>();
+  const copy = (value: unknown): unknown => {
+    if (typeof value !== 'object' || value === null) return value;
+    const done = copies.get(value);
+    if (done !== undefined) return done;
+    if (Buffer.isBuffer(value)) return remember(value, Buffer.from(value));
+    if (value instanceof Uint8Array) return remember(value, value.slice());
+    if (value instanceof Date) return remember(value, new Date(value.getTime()));
+    if (value instanceof Map) {
+      const result = remember(value, new Map());
+      for (const [key, entry] of value) result.set(copy(key), copy(entry));
+      return result;
+    }
+    if (value instanceof Set) {
+      const result = remember(value, new Set());
+      for (const entry of value) result.add(copy(entry));
+      return result;
+    }
+    if (Array.isArray(value)) {
+      const result = remember(value, new Array<unknown>(value.length));
+      value.forEach((entry, index) => { result[index] = copy(entry); });
+      return result;
+    }
+    const prototype = Object.getPrototypeOf(value) as object | null;
+    if (prototype !== Object.prototype && prototype !== null) throw new Error(`copyWorld cannot copy a ${value.constructor?.name ?? 'class'} instance`);
+    const result = remember(value, Object.create(prototype) as Record<string, unknown>);
+    for (const key of Object.keys(value)) result[key] = copy((value as Record<string, unknown>)[key]);
+    return result;
+  };
+  const remember = <T>(from: unknown, to: T): T => { copies.set(from, to); return to; };
+  return copy(world) as FakeWorld;
 }
 
 /**
@@ -339,6 +401,11 @@ async function github(world: FakeWorld, method: string, path: string, init: Requ
   if (pulls !== undefined) return pulls;
   const merged = await mergeRequest(world, method, rest, init);
   if (merged !== undefined) return merged;
+  const read = /^\/commits\/([0-9a-f]+)\/check-runs/.exec(rest);
+  if (read !== null && method === 'GET' && world.github.ci !== undefined) {
+    const checks = (world.github.checks ??= new Map());
+    if (!checks.has(read[1]!)) checks.set(read[1]!, (await world.github.ci(read[1]!)) ?? []);
+  }
   const checks = commitChecks(world, method, rest);
   if (checks !== undefined) return checks;
   const annotations = checkAnnotations(world, method, rest);
@@ -548,6 +615,14 @@ async function linear(world: FakeWorld, path: string, init: RequestInit | undefi
       // As measured: Linear refuses to restore a trashed document whose project was deleted.
       return json(200, { errors: [{ message: 'Project not found', extensions: { code: 'INPUT_ERROR' } }], data: null });
     }
+    // Linear refuses a project id that a project in its trash still holds (seen live 2026-12-08: INPUT_ERROR).
+    const projectId = operationName === 'CreateProject' ? (variables.input as { id?: string }).id : undefined;
+    if (projectId !== undefined && world.linear.deletedProjects?.some((project) => project.id === projectId) === true) {
+      return json(200, { errors: [{ message: 'Argument Validation Error', extensions: { code: 'INPUT_ERROR' } }], data: null });
+    }
+    const refusal = nestingRefusal(world, operationName, variables);
+    if (refusal !== undefined) return json(200, { errors: [{ message: refusal[0], extensions: { code: 'INPUT_ERROR', userPresentableMessage: refusal[1] } }], data: null });
+    if (operationName === 'UpdateDocument') world.updates.push({ id: variables.id as string, input: { ...(variables.input as Record<string, unknown>) } });
     // Linear refuses a client-chosen comment id it already holds (measured 2026-11-10: INPUT_ERROR "conflict on insert of Comment").
     const commentId = operationName === 'CommentOnDocument' ? (variables.input as { id?: string }).id : undefined;
     if (commentId !== undefined && world.linear.comments.has(commentId)) return json(200, { errors: [{ message: 'conflict on insert of Comment', extensions: { code: 'INPUT_ERROR' } }], data: null });
@@ -555,6 +630,24 @@ async function linear(world: FakeWorld, path: string, init: RequestInit | undefi
   }
   world.linear.beforeQuery?.(operationName, variables);
   if (operationName === 'SetupTargets') {
+    const missingField = world.linear.missingDocumentField;
+    if (missingField !== undefined) {
+      const [type, field] = missingField.split('.');
+      const selections = {
+        'Document.team': /nodes \{ team \{ id \}/,
+        'Document.parentDocument': /nodes \{ team \{ id \} parentDocument \{ id \} \}/,
+        'DocumentCreateInput.parentDocumentId': /documentCreate\(input: \{[^}]*\bparentDocumentId:/,
+        'DocumentUpdateInput.parentDocumentId': /documentUpdate\([^)]*\bparentDocumentId:/,
+        'DocumentFilter.team': /filter: \{ team:/,
+        'DocumentCreateInput.teamId': /documentCreate\(input: \{[^}]*\bteamId:/,
+        'DocumentUpdateInput.teamId': /documentUpdate\([^)]*\bteamId:/,
+      };
+      if (selections[missingField].test(query)) {
+        const message = type === 'Document' ? `Cannot query field "${field}" on type "${type}".` :
+          `Field "${field}" is not defined by type "${type}".`;
+        return json(400, { errors: [{ message, extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }] });
+      }
+    }
     const refs = variables.refs as string[];
     const hidden = (world.linear.teamsHidden ?? 0) > 0;
     if (hidden) world.linear.teamsHidden = (world.linear.teamsHidden as number) - 1;
@@ -579,7 +672,13 @@ async function linear(world: FakeWorld, path: string, init: RequestInit | undefi
     return json(200, { data: { project: { teams: { nodes } } } });
   }
   if (operationName === 'ProjectByCreationId') {
-    const nodes = world.linear.projects.filter((project) => project.id === variables.id).map(({ id, name }) => ({ id, name }));
+    // As Linear: trashed projects only with includeArchived, and archivedAt only when the query selects it.
+    const trashed = /includeArchived: true/.test(query) ? world.linear.deletedProjects ?? [] : [];
+    const selects = /nodes \{[^}]*\barchivedAt\b/.test(query);
+    const nodes = [
+      ...world.linear.projects.map(({ id, name }) => ({ id, name, ...(selects ? { archivedAt: null } : {}) })),
+      ...trashed.map(({ id, name }) => ({ id, name, ...(selects ? { archivedAt: '2026-01-01T00:00:00.000Z' } : {}) })),
+    ].filter((project) => project.id === variables.id);
     return json(200, { data: { projects: { nodes } } });
   }
   if (operationName === 'UploadAccess') {
@@ -616,22 +715,97 @@ async function linear(world: FakeWorld, path: string, init: RequestInit | undefi
     // `document(id:)`: trashed and archived documents too; an unknown id is a GraphQL error, as in Linear.
     const document = world.linear.documents.find((d) => d.id === variables.id && world.linear.blankAnswer?.(d) !== true);
     if (document === undefined) return json(200, { errors: [{ message: 'Entity not found: Document', extensions: { code: 'INPUT_ERROR' } }], data: null });
-    return json(200, { data: { document: documentNode(document, variables.withContent === true) } });
+    const childParents = variables.childParents as string[] | undefined;
+    const child = childParents === undefined ? undefined : world.linear.documents.find((d) =>
+      d.parentDocumentId !== undefined && childParents.includes(d.parentDocumentId) &&
+      d.trashed !== true && d.archivedAt === undefined && d.unlisted !== true);
+    // The query names the comments it asks for in its text, not in a variable.
+    const withComments = String(query ?? '').includes(' comments(first: 1');
+    const withCreator = String(query ?? '').includes(' creator { id }');
+    const comments = [...world.linear.comments.entries()].filter(([, comment]) => comment.documentContentId === contentIdOf(document)).map(([id]) => ({ id }));
+    return json(200, { data: {
+      document: { ...documentNode(document, variables.withContent === true), ...(withComments ? { comments: { nodes: comments.slice(0, 1) } } : {}),
+        ...(withCreator ? { creator: { id: document.creatorId ?? 'a-person' } } : {}) },
+      ...(withCreator ? { viewer: { id: 'integration-one' } } : {}),
+      ...(childParents === undefined ? {} : { children: { nodes: child === undefined ? [] : [{ id: child.id }] } }),
+    } });
   }
   return json(400, { errors: [{ message: `unknown operation ${operationName}`, extensions: { code: 'INPUT_ERROR' } }] });
+}
+
+/** The most levels Linear nests documents, counting the top one (measured 2026-12-05). */
+const PAGE_LEVELS = 5;
+
+/** The level of a document: 1 at the top. */
+function levelOf(world: FakeWorld, document: FakeDocument): number {
+  const parent = world.linear.documents.find((d) => d.id === document.parentDocumentId);
+  return parent === undefined ? 1 : levelOf(world, parent) + 1;
+}
+
+/** The pages below a document, at every depth. */
+function descendantsOf(world: FakeWorld, document: FakeDocument): FakeDocument[] {
+  const children = world.linear.documents.filter((d) => d.parentDocumentId === document.id);
+  return children.flatMap((child) => [child, ...descendantsOf(world, child)]);
+}
+
+/** How many levels a document and its pages take: 1 without pages. */
+function heightOf(world: FakeWorld, document: FakeDocument): number {
+  const children = world.linear.documents.filter((d) => d.parentDocumentId === document.id);
+  return 1 + Math.max(0, ...children.map((child) => heightOf(world, child)));
+}
+
+function samePlace(document: FakeDocument, place: { projectId?: string | null; teamId?: string | null }): boolean {
+  if (place.projectId != null) return document.projectId === place.projectId;
+  if (place.teamId != null) return document.projectId === undefined && document.teamId === place.teamId;
+  return true;
+}
+
+/** Moves a document to a project or a team zone, without touching its `updatedAt`. */
+function placeIn(document: FakeDocument, place: { projectId?: string; teamId?: string }): void {
+  if (place.projectId !== undefined) {
+    document.projectId = place.projectId;
+    delete document.teamId;
+  } else if (place.teamId !== undefined) {
+    document.teamId = place.teamId;
+    delete document.projectId;
+  }
+}
+
+/**
+ * Linear's refusals of a page create or move, as measured on 2026-12-05: a parent in another place, a sixth level,
+ * a parent in the trash. `[message, userPresentableMessage]`; undefined when the write may go ahead.
+ */
+function nestingRefusal(world: FakeWorld, operation: string, variables: Record<string, unknown>): [string, string] | undefined {
+  if (operation !== 'CreateDocument' && operation !== 'UpdateDocument') return undefined;
+  const input = variables.input as { parentDocumentId?: string | null; projectId?: string | null; teamId?: string | null };
+  if (typeof input.parentDocumentId !== 'string') return undefined;
+  const parent = world.linear.documents.find((d) => d.id === input.parentDocumentId);
+  if (parent === undefined) return ['Entity not found: Document', 'Could not find referenced Document.'];
+  if (parent.trashed === true) return ['Entity is trashed: document', 'Could not modify trashed document.'];
+  if (!samePlace(parent, input)) return ['Page container mismatch', 'A page must be in the same project, initiative, team, issue, release, or cycle as its parent.'];
+  const moved = operation === 'UpdateDocument' ? world.linear.documents.find((d) => d.id === variables.id) : undefined;
+  if (moved !== undefined && (moved.id === parent.id || descendantsOf(world, moved).includes(parent))) return ['Page parent invalid', 'A document cannot be moved under itself.'];
+  const height = moved === undefined ? 1 : heightOf(world, moved);
+  if (levelOf(world, parent) + height > PAGE_LEVELS) return ['Page depth exceeded', `Document pages can only be nested ${PAGE_LEVELS} levels deep.`];
+  return undefined;
 }
 
 /** Applies a document create, update or trash to the fake's documents and answers like Linear; undefined for other mutations. */
 function documentMutation(world: FakeWorld, operation: string, variables: Record<string, unknown>): Record<string, unknown> | undefined {
   const documents = world.linear.documents;
   if (operation === 'CreateDocument') {
-    const input = variables.input as { id?: string; title: string; content?: string; projectId?: string; teamId?: string };
+    const input = variables.input as { id?: string; title: string; content?: string; projectId?: string; teamId?: string; parentDocumentId?: string };
+    // A page lives in its parent's place (a refused mismatch was answered already).
+    const parent = documents.find((d) => d.id === input.parentDocumentId);
+    const place = parent !== undefined ? parent : input;
     const document: FakeDocument = {
       id: input.id ?? `doc-${documents.length + 1}`,
       title: input.title,
       content: world.linear.store(input.content ?? ''),
       createdAt: new Date(Date.UTC(2026, 0, 2, 0, 0, documents.length)).toISOString(),
-      ...(input.projectId !== undefined ? { projectId: input.projectId } : { teamId: input.teamId as string }),
+      creatorId: 'integration-one',
+      ...(place.projectId !== undefined ? { projectId: place.projectId } : { teamId: place.teamId as string }),
+      ...(parent !== undefined ? { parentDocumentId: parent.id } : {}),
     };
     documents.push(document);
     return { documentCreate: { success: true, document: documentNode(document, true) } };
@@ -646,19 +820,22 @@ function documentMutation(world: FakeWorld, operation: string, variables: Record
       color?: string | null;
       projectId?: string | null;
       teamId?: string | null;
+      parentDocumentId?: string | null;
     };
     if (input.content !== undefined) document.content = world.linear.store(input.content);
     if (input.title !== undefined) document.title = input.title;
     if (input.icon !== undefined) document.icon = input.icon;
     if (input.color !== undefined) document.color = input.color;
-    // A document belongs to a project or, without one, to a team (the team zone).
-    if (input.projectId != null) {
-      document.projectId = input.projectId;
-      delete document.teamId;
-    } else if (input.teamId != null) {
-      document.teamId = input.teamId;
-      delete document.projectId;
-    }
+    // A document belongs to a project or, without one, to a team (the team zone). A page follows its parent, and
+    // its own pages follow it without a change of their `updatedAt`. As measured, a place set without a parent
+    // detaches a page.
+    const parent = typeof input.parentDocumentId === 'string' ? documents.find((d) => d.id === input.parentDocumentId) : undefined;
+    const place = parent !== undefined
+      ? { ...(parent.projectId !== undefined ? { projectId: parent.projectId } : { teamId: parent.teamId as string }) }
+      : { ...(input.projectId != null ? { projectId: input.projectId } : input.teamId != null ? { teamId: input.teamId } : {}) };
+    if (parent !== undefined) document.parentDocumentId = parent.id;
+    else if (input.parentDocumentId === null || input.projectId != null || input.teamId != null) delete document.parentDocumentId;
+    for (const moved of [document, ...descendantsOf(world, document)]) placeIn(moved, place);
     touch(document);
     return { documentUpdate: { success: true, document: documentNode(document, variables.withContent === true) } };
   }
@@ -676,9 +853,15 @@ function documentMutation(world: FakeWorld, operation: string, variables: Record
   if (operation === 'TrashDocument') {
     const document = documents.find((d) => d.id === variables.id);
     if (document !== undefined) {
-      // `documentDelete` only moves the document to the trash, and sets `archivedAt` with it.
+      // `documentDelete` only moves the document to the trash, and sets `archivedAt` with it. Its pages are archived
+      // with the same time, not trashed, and keep their `updatedAt`.
       document.trashed = true;
       document.archivedAt = new Date().toISOString();
+      for (const page of descendantsOf(world, document)) {
+        if (page.archivedAt !== undefined) continue;
+        page.archivedAt = document.archivedAt;
+        page.archivedWith = document.id;
+      }
       touch(document);
     }
     return { documentDelete: { success: document !== undefined } };
@@ -710,7 +893,7 @@ function documentMutation(world: FakeWorld, operation: string, variables: Record
     const index = world.linear.projects.findIndex((p) => p.id === variables.id);
     if (index === -1) return { projectDelete: { success: false } };
     const [project] = world.linear.projects.splice(index, 1);
-    (world.linear.deletedProjects ??= []).push(project!.id);
+    (world.linear.deletedProjects ??= []).push(project!);
     // Deleting a project archives its live documents; trashed ones stay trashed.
     for (const document of documents) {
       if (document.projectId === project!.id && document.archivedAt === undefined) document.archivedAt = new Date().toISOString();
@@ -720,6 +903,12 @@ function documentMutation(world: FakeWorld, operation: string, variables: Record
   if (operation === 'RestoreDocument') {
     const document = documents.find((d) => d.id === variables.id);
     if (document !== undefined) {
+      // Restoring a parent restores the pages archived with it; a page trashed on its own stays in the trash.
+      for (const page of descendantsOf(world, document)) {
+        if (page.archivedWith !== document.id) continue;
+        delete page.archivedAt;
+        delete page.archivedWith;
+      }
       delete document.trashed;
       delete document.archivedAt;
       touch(document);
@@ -731,7 +920,7 @@ function documentMutation(world: FakeWorld, operation: string, variables: Record
 
 function inDeletedProject(world: FakeWorld, id: string): boolean {
   const projectId = world.linear.documents.find((d) => d.id === id)?.projectId;
-  return projectId !== undefined && world.linear.deletedProjects?.includes(projectId) === true;
+  return projectId !== undefined && world.linear.deletedProjects?.some((project) => project.id === projectId) === true;
 }
 
 /** Whether the comment `id` is on a document that is in the trash. */
@@ -775,6 +964,7 @@ function documentNode(d: FakeDocument, withContent: boolean) {
     updatedAt: d.updatedAt ?? d.createdAt,
     project: d.projectId !== undefined ? { id: d.projectId } : null,
     team: d.projectId === undefined && d.teamId !== undefined ? { id: d.teamId } : null,
+    parentDocument: d.parentDocumentId !== undefined ? { id: d.parentDocumentId } : null,
     ...(withContent ? { content: d.content ?? '' } : {}),
   };
 }

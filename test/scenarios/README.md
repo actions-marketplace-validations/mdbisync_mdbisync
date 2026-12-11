@@ -50,6 +50,12 @@ resolves these groups, including custom images, comments, archived documents,
 security hooks and conflict markers; it must reject unknown fixture groups.
 Slice membership alone must not substitute for a requested fixture group.
 `teamZoneLock` requires serialization for any team zones used by that setup.
+`mergeGraceSeconds` (actions mode only, 0 to 120, the action's range) sets the
+`merge-grace-seconds` input of the run's own sync workflow, for a scenario whose
+pull request checks take longer than the action's default grace. It covers the
+run's push and dispatch runs; the shared scheduled workflow keeps the default,
+so a scenario with a `run.soak` step may not set it.
+Without it the default applies.
 Every setup must isolate branches, refs and documents, enforce the shared API
 budget and clean up in a finalizer, including after faults or cancellation. Seeded fixture documents exist before
 the baseline snapshot; fixture setup writes do not count as scenario writes.
@@ -73,6 +79,47 @@ for the first document inside a project folder, which exists under every team
 selection of `mini`. Without one, a step acts on the scenario's fixture
 document, else the first document, which can sit at team level when only some
 teams are selected.
+
+### Folders as nested pages
+
+The nesting journeys (L2-45 to L2-52) check folders as nested pages: a folder is a parent page, five levels at
+most; a folder without a text has a generated heading; a page created under a file moves that file to
+`x/README.md`; the sync stops with `state-from-1-0` on a repository the title-path release synced, and
+writes nothing.
+
+- `team-document` selects the first synchronized document outside every project folder.
+- A move or add destination `team/<rest>` puts the file below the run's folder in its first team zone.
+- `linear.create-page` records the new page's id and the id of its `target` page, its parent, under that
+  selector. A later step still finds that page after its file moves.
+- `linear.move-page` sets only the page's parent document. `target` and `parent` each take `created` (the
+  page made by `linear.create-page`), `none` (the top level, for `parent`) or a document selector. A parent in
+  another container takes the page and its subtree there. Only a project page moves to the top level: a
+  team-zone page there would be below no page of the run, where cleanup does not look.
+- `linear.edit-parent` appends a sentence to the page of the folder its `target` names. That folder must have
+  no `README.md` yet, and its page must hold only its generated heading. The sentence is recorded as an edit of `<folder>/README.md`.
+- The `title-paths` fixture runs the setup and the steps before `run.upgrade` with the last title-path
+  release (`v1.0.4`). That release is extracted from its tag's `dist/` and passed as `MDBISYNC_ENGINE`.
+  `run.upgrade` records both sides as they are and switches later runs to the engine under test. A missing
+  tag makes the scenario `env-blocked`.
+
+These subjects read Linear's page tree by id:
+
+- `nesting.problems` compares the tree with the product's own placement (`nestZone`) of every file with a
+  document. It lists every mismatch: a file's title, its parents, its container, a folder that is more than
+  one page, a folder page that holds more than its generated heading, and a page without a file.
+- `nesting.lostIds` lists paths whose document from the start is no longer live.
+- `nesting.targetFolded` says whether the target file became its folder's `README.md`.
+- `nesting.targetDepth` gives the level of the target's page.
+- `nesting.createdUnderTarget` says whether the created page is still under the page it was made under, in
+  Linear and in git (its file in that page's folder).
+
+- `nesting.readmesAdded` lists folder READMEs the sync added.
+- `nesting.createdFolder` gives the folder of the created page's file below its zone (`""` at the top), and
+  `nesting.createdFolderBeforeMove` the same as the last `linear.move-page` found it, after the runs before
+  that step. A settle may take several runs, so `runs.<n>.` cannot name that moment.
+
+`nesting.changedSinceUpgrade` lists the documents `run.upgrade` recorded that are no longer mapped, and the
+files whose text changed since.
 
 `run.args.wait: false` starts an engine asynchronously; a checkpoint is reached
 before the following step executes. The harness joins that invocation after
@@ -149,10 +196,11 @@ measurements record observed loss and window duration even when nonzero.
 Each scenario declares all nine invariants. `required: false` needs a concrete
 applicability reason, for example an offline lint check with no synchronized
 state. In `actions` mode, the deployment's own follow-up runs end first. A
-sync run takes in the tracked branch as it was when it started, so a run that
-merges the sync pull request leaves that merge to the push run GitHub starts
-for it. The harness waits for that run, and for any push run no step recorded,
-as `settle` runs the next sync in `local` mode. A failed follow-up run fails
+sync run takes in the tracked branch as it was when it started, or at its own
+merge of the sync pull request; a later push waits for the next run, such as
+the push run GitHub starts for that merge. The harness waits for those runs,
+and for any push run no step recorded, as `settle` runs the next sync in
+`local` mode. A failed follow-up run fails
 the scenario. Evaluate the required invariants after the final step, before
 cleanup; I6 uses an extra read-only-observation probe of an ordinary no-change run.
 It requires that run to exit successfully and report a successful, complete
@@ -185,7 +233,7 @@ never stands in for it, since a later step could rewrite the documents.
 | I4 | State refs and sync branch move forward; a refused atomic lease changes nothing. |
 | I5 | No canary in logs, summaries, PR text or document comments. |
 | I6 | An additional unchanged run writes no documents, commits or PRs. |
-| I7 | Each synchronized path has one existing document ID with its expected mapped title. |
+| I7 | Each synchronized path has one existing document ID with its expected mapped title. An ID without a file requires a matching capture finding for a live document. |
 | I8 | No duplicate documents in the isolated project and team-zone scope. |
 | I9 | Requests are at most 2.5 per document write plus 5 per invocation. A create, update, trash or restore each counts as a write. |
 
@@ -253,16 +301,15 @@ and expected relative paths are in `unsafe-title-samples.json`, written by hand
 from the path rule; the harness unit tests check the harness oracle
 `encodeTitlePath` against them. `fixtures.unsafeTitlePaths` is that oracle's
 title-to-path map for the seeded unsafe titles, below the mapped project folder.
-Per segment, after Unicode NFC: percent-encode `%`, `\`, control characters
-and `:*?"<>|`; encode the leading character of `.`, `..`, `.git`, `.github` (case-insensitive) and Windows
-device names; represent an empty path segment as `%00`; encode trailing periods
-and spaces. Leading spaces stay as they are. Append `.md`. For a collision
-(including a case-only match or a file where a folder is needed) the older
-document keeps the plain name; the other is written directly in the mapped
-folder with its separators flattened to `%2F`, then `~` and the first twelve
-hex digits of the SHA-256 of its document ID before the extension, as in
-`notes%2Fx~<hash>.md`. For the seeded titles, which are NFC and have no empty
-segment, decoding must recover the original title; unique arbitrary filenames
+A title is one name, a `/` in it included. After Unicode NFC: percent-encode
+`%`, `/`, `\`, control characters and `:*?"<>|`; encode the leading character
+of `.`, `..`, `.git`, `.github` (case-insensitive) and Windows device names;
+encode trailing periods and spaces. Leading spaces stay as they are. Append
+`.md`. For a collision (including a case-only match) the older document keeps
+the plain name; the other gets `~` and the first twelve hex digits of the
+SHA-256 of its document ID before the extension, as in `notes~<hash>.md`. For
+the seeded titles, which are NFC, decoding must recover the original title;
+unique arbitrary filenames
 cannot satisfy the mapping and reverse-mapping assertions.
 
 ## Catalog maintenance
@@ -344,6 +391,35 @@ services:
 ```sh
 node --test test/e2e/harness/reconcile-specs.test.ts
 ```
+
+L4-20 is the opposite case: a person keeps typing at the end of one Linear
+document while `git.ci-fix` adds the fixing hooks' commits there, before and
+after the sync pull request merges. A fix is no person's edit, so no run may
+write conflict markers (`sides.markerSetCount` is 0, no conflict mark), and
+every Linear edit reaches both sides. It runs on the fakes with
+`node --test test/e2e/harness/hook-fix-specs.test.ts`.
+
+L4-21 is a person editing one document across runs: in Linear, in git (a
+different paragraph) and in Linear again, the last edit landing as the run
+merges the earlier head, whose check passed. The run that merges records
+Linear's state with that merge as its second parent
+(`runs.1.sync.record.parents.1` is `runs.1.pullRequest.merged`), so the next
+head builds on it; every sync pull request merges, and each merged head
+shared one merge base with the tracked branch (`pullRequests.mostMergeBases`
+is 1). Its unit counterpart is `src/sync/pull-request-continuous.test.ts`.
+
+L4-22 to L4-24 vary it. In L4-22 a person merges the sync pull request by
+hand after a git edit of another paragraph, then edits in Linear: the next
+pull request merges too. L4-23 makes the git edit in the same paragraph as
+the Linear edits: the merge carries conflict markers, which reach both sides
+once (`sides.markerSetCount` is 2) with the conflict mark set. L4-24 goes on
+from there: a person resolves the markers in Linear and the mark clears.
+
+Every scenario, whatever its assertions, also passes the standing check
+`standing.oneMergeBase`: after each step and follow-up run, a sync branch the
+tracked branch has not taken in yet shares exactly one merge base with it. A
+criss-cross is a conflict for GitHub, though git merges it, and GitHub runs
+no pull request checks on it, so that pull request would wait for good.
 
 L3-17 (renamed in Linear, edited in git) and L3-18 (moved in git, edited in
 Linear) run the same way. Their fake GitHub merges as GitHub does, without

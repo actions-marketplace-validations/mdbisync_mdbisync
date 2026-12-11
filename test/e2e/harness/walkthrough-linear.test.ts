@@ -30,7 +30,7 @@ class FakeLinear {
   }
 
   document(id: string, fields: Partial<LinearDocument>): void {
-    this.documents.set(id, { id, title: id, slugId: id, icon: null, color: null, content: 'Body\n', documentContentId: null, projectId: null, teamId: null,
+    this.documents.set(id, { id, title: id, slugId: id, icon: null, color: null, content: 'Body\n', documentContentId: null, projectId: null, teamId: null, parentId: null,
       trashed: false, archivedAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...fields });
   }
 
@@ -50,6 +50,12 @@ class FakeLinear {
       for (const document of this.documents.values()) if (document.projectId === project.id) document.archivedAt = new Date().toISOString();
       this.projects.delete(project.id);
       return { projectDelete: { success: true } };
+    }
+    if (name === 'TeamDocumentParents') {
+      // Every document of the fake is at the top level.
+      const team = (variables as { team?: string }).team;
+      const nodes = [...this.documents.values()].filter((document) => document.teamId === team).map((document) => ({ id: document.id, parentDocument: null }));
+      return { documents: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } };
     }
     throw new Error(`unexpected operation ${name}`);
   }

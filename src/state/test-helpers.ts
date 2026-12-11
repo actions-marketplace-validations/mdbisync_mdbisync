@@ -3,7 +3,7 @@
 // seeding working copy, and clones made the way the engine makes them.
 
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { cp, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { type AddressInfo } from 'node:net';
@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { after } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { Git, type Oid, PushedKey, signObservation } from './index.ts';
+import { Git, type IdEntry, type Oid, PushedKey, signObservation } from './index.ts';
 
 // Keep ownership from allocation, including fixtures whose setup throws before returning.
 const temporaryDirectories = new Set<string>();
@@ -53,8 +53,8 @@ export interface Fixture {
   url: string;
   /** Clones the remote without checkout and without LFS content. */
   clone(name: string): Promise<Git>;
-  /** Commits files in the seeding working copy and pushes them to `branch`. */
-  seed(files: Record<string, Buffer | string>, options?: { lfs?: string[]; branch?: string; executable?: string[] }): Promise<void>;
+  /** Commits files in the seeding working copy, without the `remove` paths, and pushes them to `branch`. */
+  seed(files: Record<string, Buffer | string>, options?: { lfs?: string[]; branch?: string; executable?: string[]; remove?: string[] }): Promise<void>;
   /** Runs git in the bare remote. */
   remote: Git;
   cleanup(): Promise<void>;
@@ -107,12 +107,68 @@ async function copyRepositories(root: string): Promise<void> {
 
 export async function createFixture(): Promise<Fixture> {
   const root = await temporaryDirectory('state-test-');
-  const bare = join(root, 'remote.git');
-  const url = pathToFileURL(bare).href;
-  const top = new Git(root);
   // Release smoke scripts run outside node:test, where nothing would remove a template.
   if (process.env.NODE_TEST_CONTEXT) await copyRepositories(root);
   else await createRepositories(root);
+  return fixtureAt(root);
+}
+
+/**
+ * A new fixture holding a copy of everything in `from`'s folder: its remote,
+ * seeding copy, clones and other files, as they are now. The repositories'
+ * paths are moved to the copy (remote URLs, and the reflogs that name
+ * them), so nothing in the copy refers to `from`. A test that needs the same
+ * starting state as many others builds it once and copies it for each.
+ */
+export async function copyFixture(from: Fixture): Promise<Fixture> {
+  const root = await temporaryDirectory('state-test-');
+  // File by file and synchronously: a fixture is a few hundred small files, which `fs.cp` copies many times slower.
+  const moves: Array<[string, string]> = [[pathToFileURL(from.root).href, pathToFileURL(root).href], [from.root, root]];
+  /** Copies `source` to `target`; `inGit` is the path of `source` inside a repository's git folder ('' for the folder itself), when it is in one. */
+  const copyFolder = (source: string, target: string, inGit: string | undefined) => {
+    mkdirSync(target, { recursive: true });
+    for (const entry of readdirSync(source, { withFileTypes: true })) {
+      const from = join(source, entry.name);
+      const to = join(target, entry.name);
+      const gitPath = inGit === undefined ? undefined : inGit === '' ? entry.name : `${inGit}/${entry.name}`;
+      if (entry.isDirectory()) copyFolder(from, to, gitPath ?? (entry.name === '.git' || entry.name.endsWith('.git') ? '' : undefined));
+      else if (entry.isSymbolicLink()) symlinkSync(readlinkSync(from), to);
+      else if (gitPath !== undefined && (gitPath === 'config' || gitPath === 'FETCH_HEAD' || gitPath.startsWith('logs/'))) {
+        // The repository's own paths: its remote's URL, and the clone and fetch lines of FETCH_HEAD and the reflogs.
+        writeFileSync(to, moves.reduce((text, [old, now]) => text.split(old).join(now), readFileSync(from, 'utf8')), { mode: statSync(from).mode });
+      } else copyFileSync(from, to);
+    }
+  };
+  copyFolder(from.root, root, undefined);
+  return fixtureAt(root);
+}
+
+/** Fixtures as `seededFixture` first built them, by name, for this process. */
+const seededTemplates = new Map<string, Promise<Fixture>>();
+
+/**
+ * The fixture `build` makes, made once per process under `name`: the first
+ * call returns what `build` made, and each later call a copy of it as it was
+ * when `build` finished (`copyFixture`). For setups that many tests of a file
+ * share and that only write repositories.
+ */
+export async function seededFixture(name: string, build: () => Promise<Fixture>): Promise<Fixture> {
+  const template = seededTemplates.get(name);
+  if (template !== undefined) return copyFixture(await template);
+  const built = await build();
+  const copy = copyFixture(built);
+  seededTemplates.set(name, copy);
+  // A template that failed is built again by the next call.
+  copy.catch(() => seededTemplates.delete(name));
+  await copy;
+  return built;
+}
+
+/** The fixture whose remote and seeding copy are in `root`. */
+function fixtureAt(root: string): Fixture {
+  const bare = join(root, 'remote.git');
+  const url = pathToFileURL(bare).href;
+  const top = new Git(root);
   const remote = new Git(bare);
 
   const work = join(root, 'seed');
@@ -138,6 +194,7 @@ export async function createFixture(): Promise<Fixture> {
         const lines = options.lfs.map((pattern) => `${pattern} filter=lfs diff=lfs merge=lfs -text\n`).join('');
         await writeFile(join(work, '.gitattributes'), lines);
       }
+      for (const path of options.remove ?? []) await rm(join(work, path));
       for (const [path, content] of Object.entries(files)) {
         await mkdir(dirname(join(work, path)), { recursive: true });
         await writeFile(join(work, path), content, { mode: options.executable?.includes(path) ? 0o755 : 0o644 });
@@ -237,20 +294,32 @@ export async function remoteRef(fixture: Fixture, ref: string): Promise<string |
 const GITHUB_MERGER = { GIT_AUTHOR_NAME: 'sync-app[bot]', GIT_AUTHOR_EMAIL: 'bot@example.com', GIT_COMMITTER_NAME: 'GitHub', GIT_COMMITTER_EMAIL: 'noreply@example.com' };
 
 /**
+ * The tree GitHub's merge of `sha` into `base` makes, or undefined where
+ * GitHub calls the pull request conflicting. GitHub's merge does not pair a
+ * rename on one side with an edit of the old path on the other: it refuses
+ * such a head, even where git's own merge detects the rename, so the fake
+ * merges without rename detection. It also refuses a head with more than one
+ * merge base against `base` (a criss-cross), which git's recursive merge
+ * merges.
+ */
+export async function githubMergeTree(fixture: Fixture, base: string, sha: string): Promise<string | undefined> {
+  const bases = (await fixture.remote.run(['merge-base', '--all', base, sha], { okCodes: [0, 1] })).stdout.toString('utf8').split('\n').filter(Boolean);
+  if (bases.length > 1) return undefined;
+  const merged = await fixture.remote.run(['-c', 'merge.renames=false', 'merge-tree', '--write-tree', base, sha], { okCodes: [0, 1] });
+  return merged.code === 0 ? merged.stdout.toString('utf8').split('\n')[0] as string : undefined;
+}
+
+/**
  * Merges a pull request in the bare remote as GitHub does: a merge commit,
- * only while the head is still `sha` (409 otherwise). GitHub's merge does
- * not pair a rename on one side with an edit of the old path on the other:
- * it refuses such a head with "Pull Request has merge conflicts" (405), even
- * where git's own merge detects the rename. So the fake merges without
- * rename detection.
+ * only while the head is still `sha` (409 otherwise), and refused as
+ * conflicting (405) where `githubMergeTree` finds no merge.
  */
 export async function mergeOnGitHub(fixture: Fixture, pr: { head: string; base: string; number: number }, sha: string, message?: string): Promise<{ sha: string } | { status: number; message?: string }> {
   if ((await remoteRef(fixture, `refs/heads/${pr.head}`)) !== sha) return { status: 409 };
   const base = await remoteRef(fixture, `refs/heads/${pr.base}`);
   if (base === null) return { status: 422 };
-  const merged = await fixture.remote.run(['-c', 'merge.renames=false', 'merge-tree', '--write-tree', base, sha], { okCodes: [0, 1] });
-  if (merged.code !== 0) return { status: 405, message: 'Pull Request has merge conflicts' };
-  const tree = merged.stdout.toString('utf8').split('\n')[0] as string;
+  const tree = await githubMergeTree(fixture, base, sha);
+  if (tree === undefined) return { status: 405, message: 'Pull Request has merge conflicts' };
   const commit = (await fixture.remote.text(['commit-tree', tree, '-p', base, '-p', sha, '-m', message ?? `Merge pull request #${pr.number} from owner/${pr.head}`], { env: GITHUB_MERGER })).trim();
   await fixture.remote.run(['update-ref', `refs/heads/${pr.base}`, commit, base]);
   return { sha: commit };
@@ -261,6 +330,17 @@ const IDENTITY_ENV = { GIT_AUTHOR_NAME: IDENTITY.name, GIT_AUTHOR_EMAIL: IDENTIT
 
 /** The key the run tests' sync holds: their Linear client secret and repository. */
 export const TEST_PUSHED_KEY = new PushedKey('client-secret', 'owner/repo');
+
+/**
+ * Signs every suspension episode of `entries` as the sync's lane push does (`PushedKey.episodeMac`), for the head it
+ * names. Tests that forge one field of an episode call it to reach the check behind the episode's signature.
+ */
+export function signEpisodes(entries: Iterable<IdEntry>, ref = 'refs/heads/mdbisync/suspended', key: PushedKey = TEST_PUSHED_KEY): void {
+  for (const entry of entries) if (entry.suspended !== undefined) {
+    delete entry.suspended.mac;
+    entry.suspended.mac = key.episodeMac(ref, entry.id, entry.suspended);
+  }
+}
 
 /**
  * Moves `ref` to a copy of its commit that the sync signed, as its own

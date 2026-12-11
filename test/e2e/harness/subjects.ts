@@ -24,6 +24,7 @@
 // A subject that none of these knows is a harness gap; the scenario-set
 // test keeps that list empty.
 
+import { formatProblemsBranch, type StateConfig } from '../../../src/state/config.ts';
 import { collectCanaryEvidence } from './checks.ts';
 import { scanNight } from './night-scan.ts';
 import { createHash } from 'node:crypto';
@@ -31,6 +32,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
+import { codePath } from '../../../src/sync/head-check.ts';
 import { HOLD_FAILED, HOLD_TIMED_OUT } from '../../../src/sync/hold.ts';
 import { BLOCKED_COMMENT, MARKS } from '../../../src/sync/marks.ts';
 import type { WriteCall } from '../../../src/pull-request/github.ts';
@@ -42,13 +44,14 @@ import { resolveTarget } from '../../../src/format/markdown.ts';
 import { imageRepairComparison } from './comparison-evidence.ts';
 import { DEFAULT_STATE_CONFIG, listTree, readBlobs, readIds, readUploads, lfsReader, lfsRemote, parseLfsPointer, type Git, resolveStateConfig, suspendedBranch } from '../../../src/state/index.ts';
 import { findFrontMatter } from '../../../src/mapping/front-matter.ts';
+import { nestingOf } from '../../../src/mapping/nesting.ts';
 import { INVALID_DIAGRAM_NOTE } from '../../corpus/documents.ts';
 import { BANK_HOME } from '../../corpus/tree.ts';
 import { BANK_DIR, engineForm, loadBank, readFixture } from '../../probe/bank.ts';
 import { canaryScan, fetchRef, fileHash, runScopeGuard, gitLinks, linearLinks, linkDestinations, linkedFile, lfsSize, lostEdits, editsFound, readSides, sameAsFile, expectsDocument, duplicateKey, isLive, snapshotRefs, REF_HISTORY_TIMES, bodyOf, titleOf, type Sides } from './checks.ts';
 import { bothVersionsComplete, colorLabel, conflictScope, CONFLICT_MARK, scanMarkers } from './conflicts.ts';
 import type { RunContext } from './context.ts';
-import { annotationPath, owningFolder, type Folder } from './corpus.ts';
+import { annotationPath, heldBack, owningFolder, type Folder } from './corpus.ts';
 import { REPO_ROOT, engineEntry } from './engine.ts';
 import { canaryIsolated, type CanaryFacts } from './security-canary.ts';
 import { isAppBot, runLogs } from './workflows.ts';
@@ -56,8 +59,10 @@ import type { PushActivity, WorkflowRun } from './github.ts';
 import { appTokenClientIds, workflowWriteCredentials } from './run-credentials.ts';
 import { isDocumentWrite, QUIET_SUBJECT, UNTOUCHED_SUBJECT } from './quiet.ts';
 import { commentsWithState, isImageNotice, noticeImageLabels, type ImageRepairSource, type ImageRepairProposal } from './image-gate.ts';
-import { lintInTree } from '../../../src/format/lint.ts';
+import { lintRecorded } from '../../../src/format/lint.ts';
 import { EnvBlockedError, NotImplementedError, ProductError } from './results.ts';
+import { chainOf, expectedPageOf, isFolderHeading, lostIds, nestingProblems, readmesAdded, readTree, UPGRADE_VIEW, type Page } from './nesting.ts';
+import { asFolderText } from '../../../src/mapping/nesting.ts';
 import { zoneConcurrent } from './concurrency.ts';
 import { documentPaths, live, MOVE_SOURCE_FOLDER, projectFolderOf, projectFolders } from './step-helpers.ts';
 import { UNSAFE_TITLES, type LinkPairFixture } from './fixtures.ts';
@@ -415,6 +420,20 @@ export function movedPath(ctx: RunContext, path: string): string {
   return source !== undefined && projectFolderOf(ctx, path) === source ? symbolicPath(ctx, path) : path;
 }
 
+/**
+ * Where a document renamed in Linear is, as specs write it. A rename keeps the
+ * document under its parent page, so its file stays in the folder it started
+ * in, which reads as `./`, whichever folder the run's selection picked. A
+ * path anywhere else reads as `movedPath` reads it; no tree path starts with
+ * `./`, so a wrong place never reads like the right one.
+ */
+export function renamedPath(ctx: RunContext, path: string): string {
+  const origin = (ctx.observations.get('target.path') as string | undefined) ?? firstDocument(ctx);
+  const folder = origin.slice(0, origin.lastIndexOf('/') + 1);
+  const name = path.startsWith(folder) ? path.slice(folder.length) : undefined;
+  return name !== undefined && !name.includes('/') ? `./${name}` : movedPath(ctx, path);
+}
+
 /** Brings commits into the person's clone; returns the ones it has afterwards. */
 async function present(git: Git, commits: readonly string[]): Promise<string[]> {
   const result: string[] = [];
@@ -695,28 +714,35 @@ export function shortSegment(segment: string, source: string): string {
 const hex = (char: string) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`;
 
 /**
- * The expected file path of a title, written from the documented path rule and
- * kept independent of the engine's own implementation. Per slash-separated
- * segment, after Unicode NFC: percent-encode `%`, `\`, control characters and
- * `:*?"<>|`; encode the leading character of `.`, `..`, `.git`, `.github` (any case) and
- * Windows device names; write an empty segment as `%00`; encode trailing
- * periods and spaces. Leading spaces stay as they are. A segment whose
- * encoded form is longer than 180 bytes is cut to its first 40 characters,
- * `~` and the first 16 hex digits of SHA-256 of the segment as titled.
+ * The expected file name of a title, written from the documented path rule and
+ * kept independent of the engine's own implementation. A title is one name, a
+ * `/` in it included. After Unicode NFC: percent-encode `%`, `/`, `\`, control
+ * characters and `:*?"<>|`; encode the leading character of `.`, `..`, `.git`,
+ * `.github` (any case) and Windows device names; encode trailing periods and
+ * spaces. Leading spaces stay as they are. A name whose encoded form is longer
+ * than 180 bytes is cut to its first 40 characters, `~` and the first 16 hex
+ * digits of SHA-256 of the name as titled. A leading dash is escaped at the
+ * repository root. An empty title is `Untitled`.
  * Collision names are `pathFitsTitle`'s, in `checks.ts`.
  */
-export function encodeTitlePath(title: string): string {
-  return title
-    .normalize('NFC')
-    .split('/')
-    .map((segment) => {
-      if (segment === '') return '%00';
-      let encoded = segment.replace(/[%\\\u0000-\u001f\u007f:*?"<>|]/g, hex);
-      if (/^(\.|\.\.|\.git|\.github)$/i.test(encoded) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(encoded)) encoded = `${hex(encoded)}${encoded.slice(1)}`;
-      encoded = encoded.replace(/[. ]+$/, (tail) => [...tail].map(hex).join(''));
-      return shortSegment(encoded, segment);
-    })
-    .join('/');
+export function encodeTitlePath(title: string, folder?: string): string {
+  const name = title.normalize('NFC');
+  if (name.trim() === '') return 'Untitled';
+  let encoded = name.replace(/[%\\/\u0000-\u001f\u007f:*?"<>|]/g, hex);
+  if (/^(\.|\.\.|\.git|\.github)$/i.test(encoded) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(encoded)) encoded = `${hex(encoded)}${encoded.slice(1)}`;
+  encoded = encoded.replace(/[. ]+$/, (tail) => [...tail].map(hex).join(''));
+  const short = shortSegment(encoded, name);
+  return folder === '' && short.startsWith('-') ? `%2D${short.slice(1)}` : short;
+}
+
+/**
+ * A fifth-level page's names below the fourth folder: its title split at ` › `, a `\›` between spaces read back
+ * as `›`. A title the split would give an empty name is one name. The journeys' titles hold no other escape.
+ */
+function tailNamesOf(title: string): string[] {
+  const names = title.split(' \u203a ');
+  if (names.some((name) => name === '')) return [title];
+  return names.map((name) => name.replace(/ \\\u203a(?= )/g, ' \u203a'));
 }
 
 function proxyRecordsSinceStart(ctx: RunContext) {
@@ -818,18 +844,38 @@ async function syncPullRequestHead(ctx: RunContext): Promise<{ git: Git; commit:
   return commit === null ? null : { git, commit };
 }
 
-/** Linear's documents as files: the path each document maps to → its content. */
+/**
+ * Linear's documents as files: the path each document maps to → its content. A page's ancestors are its folders; a
+ * page with pages under it is a folder too, whose text is its `README.md` unless it holds only its generated heading.
+ */
 function linearTree(ctx: RunContext, view: View): Map<string, string> {
   const world = ctx.live;
   const result = new Map<string, string>();
   if (world === null) return result;
-  for (const document of view.allDocuments) {
-    if (document.trashed || document.archivedAt !== null) continue;
+  const live = view.allDocuments.filter((document) => !document.trashed && document.archivedAt === null);
+  const byId = new Map(live.map((document) => [document.id, document]));
+  const parents = new Set(live.flatMap((document) => (document.parentId === null ? [] : [document.parentId])));
+  const rootFolders = new Set([...view.files.keys()].filter((path) => path.includes('/') && path.endsWith('.md')).map((path) => path.split('/')[0]));
+  const rootName = (title: string, parent: boolean): string => {
+    const encoded = encodeTitlePath(title, '');
+    const existing = encodeTitlePath(title);
+    const exists = (name: string) => parent ? rootFolders.has(name) : view.files.has(`${name}.md`);
+    return existing !== encoded && exists(existing) && !exists(encoded) ? existing : encoded;
+  };
+  for (const document of live) {
     const place = placeOf(ctx, document);
     const folder = view.folders.find((candidate) => (candidate.project !== null ? `project:${candidate.project}` : `team:${candidate.team}`) === place && (candidate.project !== null || place?.startsWith('team:')));
     if (folder === undefined) continue;
     const prefix = folder.folder === '' ? '' : `${folder.folder}/`;
-    result.set(`${prefix}${encodeTitlePath(document.title)}.md`, document.content ?? '');
+    const names: string[] = [];
+    for (let parent = byId.get(document.parentId ?? ''); parent !== undefined && !names.includes(parent.id); parent = byId.get(parent.parentId ?? '')) names.unshift(parent.id);
+    const chain = names.map((id, index) => index === 0 && prefix === '' ? rootName(byId.get(id)!.title, true) : encodeTitlePath(byId.get(id)!.title));
+    // Linear nests five levels: a fifth-level page's title holds the names of the folders below the fourth.
+    let own = encodeTitlePath(document.title);
+    if (chain.length === 0 && prefix === '') own = rootName(document.title, parents.has(document.id));
+    if (chain.length === 4) own = tailNamesOf(document.title).map((name) => encodeTitlePath(name)).join('/');
+    if (!parents.has(document.id)) result.set(`${prefix}${[...chain, own].join('/')}.md`, document.content ?? '');
+    else if (!isFolderHeading(document.content ?? '', document.title)) result.set(`${prefix}${[...chain, own, 'README'].join('/')}.md`, document.content ?? '');
   }
   return result;
 }
@@ -997,7 +1043,105 @@ function normalizedObservation(name: string, normalize: (raw: unknown, env: Env)
   return async (env) => normalize(observed(env.ctx, name), env);
 }
 
+/** Where `linear.move-page` records the created page's folder before it moves the page. */
+export const CREATED_FOLDER_BEFORE_MOVE = 'nesting.createdFolderBeforeMove';
+
+/** The folder of the file of the page `linear.create-page` made, below its zone ('' at the top); null unmapped. */
+export function createdFolderIn(ctx: RunContext, view: View): string | null {
+  const created = observed(ctx, 'linear.created') as string;
+  const path = [...view.ids].find(([, entry]) => entry.id === created)?.[0];
+  if (path === undefined) return null;
+  const zone = owningFolder(path, view.folders)?.folder ?? '';
+  const below = zone === '' ? path : path.slice(zone.length + 1);
+  return below.includes('/') ? below.slice(0, below.lastIndexOf('/')) : '';
+}
+
+/** The page tree of a view, read once per view (`readTree`). */
+const trees = new WeakMap<View, Promise<Map<string, Page>>>();
+function treeOf(env: Env, view: View): Promise<Map<string, Page>> {
+  let tree = trees.get(view);
+  if (tree === undefined) {
+    tree = readTree(env.ctx, view.ids);
+    trees.set(view, tree);
+  }
+  return tree;
+}
+
+/** The target document's page in this view's tree. */
+async function targetPage(env: Env): Promise<{ path: string; page: Page | undefined; tree: Map<string, Page> }> {
+  const view = await env.view();
+  const { path, id } = targetIn(env, view);
+  const tree = await treeOf(env, view);
+  return { path, page: id === undefined ? undefined : tree.get(id), tree };
+}
+
+/** Folders as nested pages (`nesting.ts`): the journeys of nested create, moves, depth and migration. */
+const NESTING_SUBJECTS: Record<string, Compute> = {
+  // Only files with a document: the product places what it synchronizes, not a held-back file.
+  'nesting.problems': async (env) => {
+    const view = await env.view();
+    return nestingProblems(new Set([...view.files.keys()].filter((path) => view.ids.has(path))), view.ids, await treeOf(env, view), view.folders, expectedPageOf, isFolderHeading);
+  },
+  'nesting.lostIds': async (env) => {
+    const view = await env.view();
+    const before = observed(env.ctx, BEFORE_VIEW) as View;
+    return lostIds(before.ids, view.ids, await treeOf(env, view));
+  },
+  'nesting.readmesAdded': async (env) => {
+    const view = await env.view();
+    const before = observed(env.ctx, BEFORE_VIEW) as View;
+    const moved = env.ctx.observations.get('git.moved') as { to: string } | undefined;
+    const written = new Set([...env.ctx.edits.filter((edit) => edit.side === 'git').map((edit) => edit.path), ...(moved === undefined ? [] : [moved.to])]);
+    return readmesAdded(new Set(before.files.keys()), new Set(view.files.keys()), written).map((path) => symbolicPath(env.ctx, path));
+  },
+  // The target `x.md` became the folder text `x/README.md` (its page got a page of its own), named as the product
+  // names a folder (`asFolderText`).
+  'nesting.targetFolded': async (env) => {
+    const origin = observed(env.ctx, 'target.path') as string;
+    const view = await env.view();
+    const { path } = targetIn(env, view);
+    const zone = owningFolder(origin, view.folders)?.folder ?? '';
+    const prefix = zone === '' ? '' : `${zone}/`;
+    return path === `${prefix}${asFolderText(origin.slice(prefix.length))}`;
+  },
+  // The folder of the created page's file now, and as the last `linear.move-page` found it, after the runs before it.
+  'nesting.createdFolder': async (env) => createdFolderIn(env.ctx, await env.view()),
+  'nesting.createdFolderBeforeMove': async (env) => observed(env.ctx, CREATED_FOLDER_BEFORE_MOVE),
+  // The created page is still under the page it was made under, in Linear and in git: its file sits in the folder
+  // whose README is that page's file.
+  'nesting.createdUnderTarget': async (env) => {
+    const view = await env.view();
+    const created = observed(env.ctx, 'linear.created') as string;
+    const under = observed(env.ctx, 'linear.createdUnder') as string;
+    const pathOf = (id: string) => [...view.ids].find(([, entry]) => entry.id === id)?.[0];
+    const [file, parentFile] = [pathOf(created), pathOf(under)];
+    const page = (await treeOf(env, view)).get(created);
+    return file !== undefined && parentFile !== undefined && parentFile.endsWith('/README.md') && page?.parentId === under
+      && file.slice(0, file.lastIndexOf('/')) === parentFile.slice(0, parentFile.lastIndexOf('/'));
+  },
+  // Documents the upgrade lost, and files whose text the upgrade changed: the engine under test changes nothing the old release wrote.
+  'nesting.changedSinceUpgrade': async (env) => {
+    const at = observed(env.ctx, UPGRADE_VIEW) as View;
+    const view = await env.view();
+    const now = new Map([...view.ids].map(([path, entry]) => [entry.id, path]));
+    const problems: string[] = [];
+    for (const [path, entry] of at.ids) {
+      const moved = now.get(entry.id);
+      if (moved === undefined) problems.push(`${symbolicPath(env.ctx, path)}: its document is no longer mapped`);
+      else if (view.files.get(moved) !== at.files.get(path)) problems.push(`${symbolicPath(env.ctx, path)}: its text changed`);
+    }
+    return problems.sort();
+  },
+  // Levels from the top of its container to the target's page, the page itself included.
+  'nesting.targetDepth': async (env) => {
+    const { page, tree } = await targetPage(env);
+    if (page === undefined) throw new ProductError('the target has no page in Linear');
+    return chainOf(tree, page).length + 1;
+  },
+};
+
 export const SUBJECTS: Record<string, Compute> = {
+  ...NESTING_SUBJECTS,
   // --- documents in Linear --------------------------------------------------------------
   // Three names the specs use for the same thing: the document's text in Linear, image links mapped.
   'documents.body': linearBody,
@@ -1009,6 +1153,7 @@ export const SUBJECTS: Record<string, Compute> = {
   'documents.icon': async (env) => (await target(env)).document?.icon ?? null,
   'documents.color': async (env) => (await target(env)).document?.color ?? null,
   'documents.state': async (env) => stateOf((await target(env)).document),
+  'documents.createdState': async (env) => stateOf(await documentById(env.ctx, observed(env.ctx, 'linear.created') as string)),
   'documents.comments': async (env) => commentsOf(env, (await target(env)).id),
   'documents.location': async (env) => placeOf(env.ctx, (await target(env)).document),
   'documents.bytes': async (env) => new Map([...(await env.view()).documents.values()].map((document) => [document.id, sha256(document.content ?? '')])),
@@ -1062,9 +1207,24 @@ export const SUBJECTS: Record<string, Compute> = {
       return document !== undefined && documentBody(view, path, document) === fileBody(view, path);
     });
   },
+  // The format problems pull request: what it held when a person merged it, and how many are open now.
+  'formatProblems.beforeMerge': async (env) => observed(env.ctx, 'formatProblems.beforeMerge'),
+  'formatProblems.openCount': async (env) => {
+    const branch = formatProblemsBranch({ syncBranch: env.ctx.names.syncBranch } as StateConfig);
+    return (await env.ctx.live?.rest.pullRequests(branch, 'open') ?? []).filter((pr) => pr.head.ref === branch).length;
+  },
+  // The files this scenario gave format problems that the last run's format problems pull request still lists.
+  'formatProblems.scenarioFilesLeft': async (env) => {
+    const report = ownResults(env.ctx).at(-1)?.report as { formatProblems?: { files?: Array<{ path: string }> } | null } | null | undefined;
+    const files = report?.formatProblems?.files;
+    if (files === undefined) throw new Error('the last run reported no format problems step');
+    const own = new Set([env.ctx.observations.get('target.path'), env.ctx.observations.get('git.added')].filter((path): path is string => typeof path === 'string'));
+    if (own.size !== 2) throw new Error('the scenario recorded neither its footnoted target nor its added file');
+    return sorted(files.map((file) => file.path).filter((path) => own.has(path)));
+  },
   'documents.leftOutPaths': async (env) => {
     const view = await env.view();
-    const lintErrors = [...manifestOf(env.ctx)].filter(([, entry]) => entry.class === 'lint-error').map(([path]) => path);
+    const lintErrors = [...manifestOf(env.ctx)].filter(([, entry]) => heldBack(entry)).map(([path]) => path);
     return sorted(lintErrors.filter((path) => view.ids.has(path)));
   },
   'documents.mermaidBytes': async (env) => mermaidFences(env, 'linear'),
@@ -1115,6 +1275,32 @@ export const SUBJECTS: Record<string, Compute> = {
   'input.unsyncedLinks': async (env) => linkMap(env, 'unsynced-git'),
   'input.relativeLinks': async (env) => linkMap(env, 'relative-git'),
   'capture.relativeLinks': async (env) => linkMap(env, 'relative-capture'),
+  'capture.targetRemoved': async (env) => {
+    const { path } = await target(env);
+    return ownResults(env.ctx).some(({report}) => {
+      const { value } = pathValue(report, ['capture', 'removed']);
+      return Array.isArray(value) && value.includes(path);
+    });
+  },
+  'capture.targetBlockedReasons': async (env) => {
+    const { path } = await target(env);
+    return sorted(new Set(ownResults(env.ctx).flatMap(({report}) => {
+      const { value } = pathValue(report, ['capture', 'blocked']);
+      if (!Array.isArray(value)) return [];
+      return value.filter((entry) => entry.path === path).flatMap((entry) =>
+        (entry.findings as Array<{reason?: string}>).flatMap(({reason}) => reason === undefined ? [] : [reason]));
+    })));
+  },
+  'capture.targetBlockedWhileWritingGitEdit': async (env) => {
+    const { path } = await target(env);
+    const edits = new Set(env.ctx.edits.filter((edit) => edit.side === 'git').map((edit) => edit.path));
+    return ownResults(env.ctx).some(({report}) => {
+      const { value: blocked } = pathValue(report, ['capture', 'blocked']);
+      const { value: updated } = pathValue(report, ['sync', 'updated']);
+      return Array.isArray(blocked) && blocked.some((entry) => entry.path === path)
+        && Array.isArray(updated) && updated.some((path) => edits.has(path));
+    });
+  },
   // Every link with a fragment to another synchronized document keeps its fragment on the document URL.
   'documents.supportedAnchorsPreserved': async (env) => {
     const view = await env.view();
@@ -1200,7 +1386,9 @@ export const SUBJECTS: Record<string, Compute> = {
   'documents.deletedRestorable': async (env) => restorable(env.ctx, beforeId(env.ctx, observed(env.ctx, 'git.deleted') as string)),
   'expected.pathTitle': async (env) => {
     const moved = observed(env.ctx, 'git.moved') as { to: string };
-    return expectedPlace((await env.view()).folders, moved.to)?.title ?? null;
+    const folder = owningFolder(moved.to, (await env.view()).folders);
+    // Its title under its folder's page, from its path in its zone.
+    return folder === null ? null : nestingOf(`${titleOf(moved.to, folder.folder)}.md`, folder.folder === '').title;
   },
   'expected.destination': async (env) => {
     const annotation = env.ctx.observations.get('git.annotation') as { project: string } | undefined;
@@ -1331,6 +1519,7 @@ export const SUBJECTS: Record<string, Compute> = {
   },
   'tracked.documentPath': async (env) => symbolicPath(env.ctx, (await target(env)).path),
   'tracked.movedPath': async (env) => movedPath(env.ctx, (await target(env)).path),
+  'tracked.renamedPath': async (env) => renamedPath(env.ctx, (await target(env)).path),
   'tracked.createdPath': async (env) => {
     const view = await env.view();
     const id = observed(env.ctx, 'linear.created') as string;
@@ -1653,6 +1842,31 @@ export const SUBJECTS: Record<string, Compute> = {
     if (merged.length !== 1) throw new ProductError(`${merged.length} sync pull requests merged, not exactly one`);
     return (merged[0] as { merge_commit_sha?: string | null }).merge_commit_sha ?? null;
   },
+  // The most merge bases a sync pull request's head shared with the tracked branch: a merged one at its merge (the
+  // merge commit's two parents), an open one with the tracked branch now. More than one is a criss-cross, which
+  // GitHub can refuse as conflicting although git merges it.
+  'pullRequests.mostMergeBases': async (env) => {
+    const git = await person(env.ctx);
+    const tip = (await env.view()).tip;
+    let most = 0;
+    for (const pr of await pullRequestsSinceStart(env.ctx)) {
+      const merge = (pr as { merge_commit_sha?: string | null }).merge_commit_sha;
+      let pair: string[] = [];
+      if (pr.merged_at !== null && typeof merge === 'string') {
+        await git.run(['fetch', '--quiet', 'origin', merge]);
+        pair = await parents(git, merge);
+      } else if (pr.state === 'open') {
+        const head = await fetchRef(git, `refs/pull/${pr.number}/head`);
+        if (head === null) throw new EnvBlockedError(`the head of sync pull request ${pr.number} could not be fetched`);
+        pair = [tip, head];
+      }
+      if (pair.length !== 2) continue;
+      // No common base at all counts as none.
+      const bases = (await git.run(['merge-base', '--all', ...pair], { okCodes: [0, 1] })).stdout.toString('utf8').split('\n').filter(Boolean);
+      most = Math.max(most, bases.length);
+    }
+    return most;
+  },
   'pullRequests.reopenedFromSameBranch': async (env) => (await pullRequestsSinceStart(env.ctx)).filter((pr) => pr.head.ref === env.ctx.names.syncBranch).length >= 2,
   'pullRequests.includesAllEdits': async (env) => {
     const view = await env.view();
@@ -1906,7 +2120,7 @@ export const SUBJECTS: Record<string, Compute> = {
   'imageRepair.listedInPr': async (env) => {
     const source = observed(env.ctx, 'imageRepair.source') as ImageRepairSource;
     return (observed(env.ctx, 'imageRepair.proposal') as ImageRepairProposal).description
-      .includes(`${source.path}: image ${source.image} of ${source.total} (line ${source.line}).`);
+      .includes(`${codePath(source.path)}: image ${source.image} of ${source.total} (line ${source.line}).`);
   },
   'imageRepair.merged': async (env) => {
     const proposal = observed(env.ctx, 'imageRepair.proposal') as ImageRepairProposal;
@@ -1983,7 +2197,7 @@ export const SUBJECTS: Record<string, Compute> = {
       const files = new Set((await listTree(git, head)).filter((entry) => entry.type === 'blob' && entry.mode !== '120000').map((entry) => entry.path));
       const texts = await treeFiles(git, head, (path) => changed.includes(path));
       for (const path of changed) {
-        for (const finding of lintInTree(path, texts.get(path)?.toString('utf8') ?? '', files)) findings.add(`${path}: ${finding.rule}`);
+        for (const finding of lintRecorded(path, texts.get(path)?.toString('utf8') ?? '', files)) findings.add(`${path}: ${finding.rule}`);
       }
     }
     return sorted(findings);
@@ -2017,6 +2231,12 @@ export const SUBJECTS: Record<string, Compute> = {
     });
   },
   'syncBranch.ciFixRetained': async (env) => retained(env, observed(env.ctx, 'ciFix.commits') as string[]),
+  /** Conflict marker sets in every tracked file and every document of the scenario's view. */
+  'sides.markerSetCount': async (env) => {
+    const view = await env.view();
+    const texts = [...view.files.values(), ...[...view.documents.values()].map((document) => document.content ?? '')];
+    return texts.reduce((count, text) => count + scanMarkers(text).sets.length, 0);
+  },
   'syncBranch.ciFixCommitCount': async (env) => {
     const commits = observed(env.ctx, 'ciFix.commits') as string[];
     let count = 0;
@@ -2106,6 +2326,10 @@ export const SUBJECTS: Record<string, Compute> = {
 
   // --- writes and budget ----------------------------------------------------------------------
   'writes.linear': async (env) => documentWrites(env.ctx),
+  'writes.linearTrashRequests': async (env) => {
+    if (env.ctx.proxy === null) throw new EnvBlockedError('trash requests require the local Linear proxy');
+    return proxyRecordsSinceStart(env.ctx).filter((record) => record.operation === 'TrashDocument' && record.kind === 'mutation').length;
+  },
   'writes.git': async (env) => gitWrites(env.ctx),
   'writes.total': async (env) => documentWrites(env.ctx) + (await gitWrites(env.ctx)) + (await pullRequestsSinceStart(env.ctx)).length,
   'proxy.injectedOperations': async (env) => proxyRecordsSinceStart(env.ctx).filter((record) => record.injected).map((record) => record.operation),
@@ -2183,7 +2407,7 @@ export const SUBJECTS: Record<string, Compute> = {
   'tokens.killedRunRevokedByCleanup': async (env) => tokenRevoked(env, 'killed'),
 
   // --- expectations from the corpus and the setup ----------------------------------------------
-  'corpus.lintErrors': async (env) => env.ctx.live === null ? observed(env.ctx, 'corpus.lintErrors') : sorted([...manifestOf(env.ctx)].filter(([, entry]) => entry.class === 'lint-error').map(([path]) => path)),
+  'corpus.lintErrors': async (env) => env.ctx.live === null ? observed(env.ctx, 'corpus.lintErrors') : sorted([...manifestOf(env.ctx)].filter(([, entry]) => heldBack(entry)).map(([path]) => path)),
   'fixtures.bothCollisionPaths': async (env) => sorted([...manifestOf(env.ctx)].filter(([, entry]) => entry.synced && entry.kind === 'markdown' && entry.rule === 'duplicate-title').map(([path]) => path)),
   'expected.initialPlan.paths': async (env) => sorted((await env.view()).files.keys()),
   // Every path the dry run acts on (overwrite, create, remove); the annotation READMEs it keeps are not actions.

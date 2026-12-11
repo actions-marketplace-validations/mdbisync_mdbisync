@@ -10,15 +10,18 @@ export {
   resolveStateConfig,
   stateRef,
   suspendedBranch,
+  formatProblemsBranch,
 } from './config.ts';
 export { Git, GitError, GitOutputLimitError, type Oid } from './git.ts';
 export { showCommit } from './commit-format.ts';
-export { PushedKey, type PushedRecord, type SignedRepair } from './pushed.ts';
-export { signObservation, signedObservation, trustedObservation } from './observation.ts';
+export { PushedKey, type LaneBases, type LaneBasesRecord, type PushedRecord, type SignedEpisode, type SignedRepair } from './pushed.ts';
+export { signObservation, signedObservation, trustedObservation, signIdsTrailers, signedIdsMessage } from './observation.ts';
 export { type LfsPointer, type LfsRead, type LfsReadResult, GitLfsMissingError, lfsPush, lfsReader, lfsRemote, type LfsRemote, missingLfsObjects, parseLfsPointer, requireGitLfs } from './lfs.ts';
 export { type CommitIdentity, type CommitSpec, NEUTRAL_IDENTITY, type TreeEntry, buildTree, checkRepoPath, commitTree, listTree, placeEntries, readBlobs, writeBlob } from './objects.ts';
 export {
   type CommitStateOptions,
+  DIRECTIONS,
+  type Direction,
   INITIAL_SYNC_FROM_LINEAR_RECORD,
   INITIAL_SYNC_FROM_LINEAR_TITLE,
   INITIAL_SYNC_PROGRESS,
@@ -29,7 +32,15 @@ export {
   initialRecordChangesParent,
   isAncestor,
   initialSyncProgressMessage,
+  parseInitialSyncProgress,
   readInitialSyncProgress,
+  FOLDERS_FILE,
+  type FolderEntry,
+  type FolderIds,
+  readFolders,
+  readParked,
+  PARKED_FILE,
+  type ParkedPages,
   RESERVED_IDS_FILE,
   type ReservedIds,
   readReservedIds,
@@ -42,9 +53,14 @@ export {
   readWrittenMacs,
   SYNC_PUSHED_FILE,
   readSyncPushed,
+  LANE_BASES_FILE,
+  readLaneBases,
   type FetchedState,
   type FileRead,
   IDS_FILE,
+  FORMAT_FILE,
+  STATE_FORMAT,
+  writtenBy10,
   type IdEntry,
   type SuspensionEpisode,
   type IdMap,
@@ -58,6 +74,8 @@ export {
   landedRefs,
   movedRefs,
   refusedPushes,
+  refusalStands,
+  onlyOwnStateRefused,
   type StateSnapshot,
   UPLOADS_FILE,
   UPLOADS_REBUILDING,

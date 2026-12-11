@@ -11,12 +11,18 @@ import type { LinearClient, LinearDocument } from '../../../src/linear/index.ts'
 import type { Definition, Image, Link, Nodes } from 'mdast';
 import { fixText } from '../../../src/format/fix.ts';
 import { parse, splitFile, visit } from '../../../src/format/markdown.ts';
+import { lintText } from '../../../src/format/lint.ts';
+import { LINT_RULE_BLOCKS, NOT_IN_LINEAR_EXPORT } from '../../../src/format/rules.ts';
+import { sameText } from '../../format/text-and-places.ts';
 import { readKeptAnnotations } from '../../../src/initial-sync/confirm.ts';
 import { UPLOAD_TOO_LARGE, UPLOAD_UNREADABLE } from '../../../src/initial-sync/uploads.ts';
-import { IDS_FILE, PushedKey, readIds, readUploads, resolveStateConfig, stateRef, type Git, type IdMap } from '../../../src/state/index.ts';
-import type { RunContext } from './context.ts';
-import { annotatedFolders, annotationPath, owningFolder, type Folder } from './corpus.ts';
-import type { EngineResult } from './engine.ts';
+import type { RunReport } from '../../../src/run/finish.ts';
+import { observedBlobs } from '../../../src/sync/recorded.ts';
+import { type ParentFolder, type ZoneNesting, nestZone } from '../../../src/mapping/nesting.ts';
+import { IDS_FILE, PushedKey, readIds, readUploads, resolveStateConfig, stateRef, type Git, type IdMap, type Oid } from '../../../src/state/index.ts';
+import { evidenceSecrets, type RunContext } from './context.ts';
+import { annotatedFolders, annotationPath, heldBack, owningFolder, type Folder } from './corpus.ts';
+import { maskSecrets, type EngineResult } from './engine.ts';
 import { ownedDocuments } from './ownership.ts';
 import { pullTracked } from './person-git.ts';
 import { HarnessGapError, NotImplementedError, ProductError, type CheckOutcome } from './results.ts';
@@ -50,9 +56,12 @@ export function isLive(document: LinearDocument | undefined): document is Linear
   return document !== undefined && !document.trashed && document.archivedAt === null;
 }
 
-/** Two live documents with the same key are duplicates: the same title in the same place (a project, else a team zone). */
+/**
+ * Two live documents with the same key are duplicates: the same title under the same parent in the same
+ * place (a project, else a team zone). The title is the key's last part.
+ */
 export function duplicateKey(document: LinearDocument): string {
-  return `${document.projectId ?? document.teamId}:${document.title}`;
+  return `${document.projectId ?? document.teamId}:${document.parentId ?? ''}:${document.title}`;
 }
 
 export function titleOf(path: string, folderOfPath: string): string {
@@ -65,8 +74,8 @@ export function titleOf(path: string, folderOfPath: string): string {
  * the documented path rule gives the document with this title and id: the
  * title as it is (an existing git spelling the rule keeps), its encoded path
  * (`encodeTitlePath`), or its collision name directly in the folder: the
- * encoded title with `/` flattened to `%2F` (cut like a long segment, hashing
- * the title, past 180 bytes), `~`, the first twelve hex digits of
+ * encoded title (cut like a long name, hashing the title, past 180 bytes), `~`,
+ * the first twelve hex digits of
  * SHA-256(document id) and an optional `-` and digits. A collision name made
  * from another document's id, or one placed in a subfolder, does not fit.
  * Whether the folder is the document's own place is I7's separate check.
@@ -266,6 +275,15 @@ export function sameAsFile(text: string, content: string, path: string, sides: L
   return expected === content || expected === fixText(content);
 }
 
+/**
+ * Whether a document differs from its file only by formatting Linear drops: the file has a construct Linear's
+ * export never holds (`NOT_IN_LINEAR_EXPORT`), and the document keeps its text, URLs and their places.
+ */
+export function formattingLinearDrops(text: string, content: string, path: string, sides: LinkTargets): boolean {
+  if (!lintText(path, text).some((finding) => NOT_IN_LINEAR_EXPORT.has(finding.rule))) return false;
+  return sameText(expectedDocumentText(text, path, sides), content);
+}
+
 /** The text a file's document must hold: the file's body, its links in Linear's form. */
 export function expectedDocumentText(text: string, path: string, sides: LinkTargets): string {
   return linearLinks(bodyOf(text), path, sides);
@@ -315,15 +333,21 @@ export function scanCanaries(texts: ReadonlyMap<string, string>, canaries: Itera
 /**
  * I9: requests per written document stay at or under 2.5, plus at most 5 per
  * run, plus at most 2 per document whose suspended mark or comment was set,
- * changed or cleared in a run, plus at most 2 per document whose conflict
- * notice was set or resolved in a run.
+ * changed or cleared in a run, plus 1 per run whose suspended marks step read
+ * its documents again, plus at most 2 per document whose conflict notice was
+ * set or resolved in a run.
  */
-export function budgetHolds(requests: number, documentsWritten: number, runs: number, holdChanges = 0, conflictNotices = 0): boolean {
-  return requests <= budgetLimit(documentsWritten, runs, holdChanges, conflictNotices);
+export function budgetHolds(requests: number, documentsWritten: number, runs: number, holdChanges = 0, conflictNotices = 0, holdRereads = 0): boolean {
+  return requests <= budgetLimit(documentsWritten, runs, holdChanges, conflictNotices, holdRereads);
 }
 
-export function budgetLimit(documentsWritten: number, runs: number, holdChanges = 0, conflictNotices = 0): number {
-  return REQUESTS_PER_DOCUMENT * documentsWritten + REQUESTS_PER_RUN * runs + 2 * holdChanges + 2 * conflictNotices;
+export function budgetLimit(documentsWritten: number, runs: number, holdChanges = 0, conflictNotices = 0, holdRereads = 0): number {
+  return REQUESTS_PER_DOCUMENT * documentsWritten + REQUESTS_PER_RUN * runs + 2 * holdChanges + 2 * conflictNotices + holdRereads;
+}
+
+/** The runs whose report has a suspended marks result: their marks step read its documents again, in one request. */
+export function reportedHoldRereads(reports: ReadonlyArray<Record<string, unknown> | null>): number {
+  return reports.filter((report) => (report?.['pullRequest'] as Record<string, unknown> | null | undefined)?.['holdMarks'] != null).length;
 }
 
 /** The documents whose conflict notice was set or resolved, over the runs' reports (`conflictNotices`), once each time. */
@@ -351,6 +375,9 @@ export function reportedHoldChanges(reports: ReadonlyArray<Record<string, unknow
  * `same-as` compares with the subject its `expected` names. A failed
  * comparison of two path maps names the differing paths.
  */
+/** Subjects whose value is a list of problems, each a sentence (`nesting.ts`). */
+const NESTING_PROBLEMS = /^nesting\.(problems|changedSinceUpgrade)$/;
+
 export async function evaluateAssertion(ctx: RunContext, assertion: Assertion): Promise<{ holds: true } | { holds: false; reason: string }> {
   const actual = await resolveSubject(ctx, assertion.subject);
   if (!actual.known) throw new HarnessGapError(`assertion subject ${assertion.subject}`);
@@ -373,6 +400,11 @@ export async function evaluateAssertion(ctx: RunContext, assertion: Assertion): 
     const missing = ctx.observations.has('conflict.paths') ? [...marks].filter(([, marked]) => !marked).map(([path]) => path) : [];
     const describe = (paths: string[]) => `${JSON.stringify(paths.slice(0, 5))}${paths.length > 5 ? ` and ${paths.length - 5} more` : ''}`;
     return { holds: false, reason: `${assertion.operator} did not hold: expected ${JSON.stringify(expected)}, actual ${actual.value}; marked paths ${describe(marked)}${missing.length === 0 ? '' : `; missing marks ${describe(missing)}`}` };
+  }
+  // The nesting journeys' problem lists name each problem: the first ones say why a journey is red.
+  if (NESTING_PROBLEMS.test(assertion.subject) && Array.isArray(actualValue) && actualValue.length > 0) {
+    const shown = actualValue.slice(0, 5).map(String);
+    return { holds: false, reason: `${assertion.operator} did not hold: ${shown.join('; ')}${actualValue.length > 5 ? `; and ${actualValue.length - 5} more` : ''}` };
   }
   const paths = assertion.subject === 'summary.collisionPaths' && ['same-as', 'equal'].includes(assertion.operator)
     ? differingCollisionPaths(actual.value, expected)
@@ -703,12 +735,12 @@ export async function readSides(ctx: RunContext, options: { allowNoIds?: boolean
   const readmes = new Map<string, string>();
   for (const path of tracked) if (/(^|\/)README\.md$/.test(path)) readmes.set(path, readFileSync(join(git.dir, path), 'utf8'));
   const folders = annotatedFolders(readmes);
-  // Files of the slice that the corpus marks as not synchronized or left out (lint errors) have no document.
+  // Files of the slice that the corpus marks as not synchronized or held back (blocking lint errors) have no document.
   const manifest = new Map(world.manifest.files.map((file) => [file.path, file]));
   const unsynced = new Set<string>();
   for (const [target, source] of world.tree.paths) {
     const entry = manifest.get(source);
-    if (entry !== undefined && (!entry.synced || entry.class === 'lint-error')) unsynced.add(target);
+    if (entry !== undefined && (!entry.synced || heldBack(entry))) unsynced.add(target);
   }
   const files = new Map<string, string>();
   const hashToPath = new Map<string, string>();
@@ -843,15 +875,15 @@ const OBSERVED_DIGEST = /^[0-9a-f]{64}$/;
 
 /**
  * The document ids whose entries changed between `old` and `next` (both a
- * parsed `ids.json`) when they changed only in `observedDigest` values: the
- * same paths, each with an entry equal to its old one (the same document id)
- * apart from a digest that both record in the form `readIds` accepts. Null
+ * parsed `ids.json`) when they changed only in authenticated observed digests:
+ * the same paths and entries, with both versions of each changed digest
+ * signed for that path and document, or an unchanged digest gains a valid signature. Null
  * for any other change, and for none. A capture records Linear's new raw form
  * of a document this way when the file text it maps to did not change, so
  * the next sync does not read the same body again; Linear saves a table
  * document when it is first opened.
  */
-export function digestOnlyIdsChange(old: unknown, next: unknown): string[] | null {
+export function digestOnlyIdsChange(old: unknown, next: unknown, blobs: ReadonlyMap<string, Oid>, key: PushedKey): string[] | null {
   const object = (value: unknown): Record<string, unknown> | null => (value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null);
   const before = object(old);
   const after = object(next);
@@ -863,12 +895,16 @@ export function digestOnlyIdsChange(old: unknown, next: unknown): string[] | nul
     const was = object(before[path]);
     const now = object(after[path]);
     if (was === null || now === null) return null;
-    const { observedDigest: wasDigest, ...wasRest } = was;
-    const { observedDigest: nowDigest, ...nowRest } = now;
+    const { observedDigest: wasDigest, observedMac: wasMac, ...wasRest } = was;
+    const { observedDigest: nowDigest, observedMac: nowMac, ...nowRest } = now;
     if (!isDeepStrictEqual(wasRest, nowRest)) return null;
-    if (wasDigest === nowDigest) continue;
-    if (typeof wasDigest !== 'string' || typeof nowDigest !== 'string' || !OBSERVED_DIGEST.test(wasDigest) || !OBSERVED_DIGEST.test(nowDigest)) return null;
-    changed.push(String(now['id']));
+    if (wasDigest === nowDigest && wasMac === nowMac) continue;
+    const id = now['id'];
+    if (typeof id !== 'string' || typeof wasDigest !== 'string' || typeof nowDigest !== 'string' || !OBSERVED_DIGEST.test(wasDigest) || !OBSERVED_DIGEST.test(nowDigest)) return null;
+    const blob = blobs.get(path);
+    if (blob === undefined || !key.verifiesObserved(path, id, blob, nowDigest, nowMac)) return null;
+    if (wasDigest !== nowDigest && !key.verifiesObserved(path, id, blob, wasDigest, wasMac)) return null;
+    changed.push(id);
   }
   return changed.length === 0 ? null : changed;
 }
@@ -879,9 +915,10 @@ const BARE_CAPTURE_IDS_MESSAGE = 'Capture document ids';
 /**
  * The document ids whose digests the `ids` state ref's move from `old` to
  * `next` recorded, when that is all the move did: `next` is the ref's tip,
- * every commit from `old` to it has one parent, changes `ids.json` alone and
- * carries a capture's bare message (no cursor or held removal, not an initial
- * sync's progress), and `ids.json` changed as `digestOnlyIdsChange` allows.
+ * every commit from `old` to it has one parent, and records only digests
+ * or migration progress. A progress-only commit carries the refresh position
+ * and has no tree changes. A digest update changes only `ids.json` as
+ * `digestOnlyIdsChange` allows.
  * Null for any other move; a commit git cannot read counts as one.
  */
 export async function digestOnlyIdsMove(ctx: RunContext, old: string, next: string): Promise<string[] | null> {
@@ -895,14 +932,21 @@ export async function digestOnlyIdsMove(ctx: RunContext, old: string, next: stri
   // A bare capture message also clears the removals the last capture held: there must be none to clear.
   const held = await git.run(['log', '-1', '--format=%B', `--grep=^${BARE_CAPTURE_IDS_MESSAGE}`, old], { okCodes: [0, 128] });
   if (held.code !== 0 || /^Removal-held: /m.test(held.stdout.toString('utf8'))) return null;
+  let markerOnly = true;
   for (const [commit, parent] of commits as Array<[string, string]>) {
-    // The one change: ids.json modified in place, an ordinary file before and after.
     const raw = await git.run(['diff-tree', '--no-commit-id', '--no-renames', '--raw', '-r', parent, commit], { okCodes: [0, 128] });
     const lines = raw.stdout.toString('utf8').split('\n').filter(Boolean);
-    if (raw.code !== 0 || lines.length !== 1 || !/^:100644 100644 [0-9a-f]+ [0-9a-f]+ M\t/.test(lines[0] as string) || !(lines[0] as string).endsWith(`\t${IDS_FILE}`)) return null;
     const body = await git.run(['log', '-1', '--format=%B', commit], { okCodes: [0, 128] });
-    if (body.code !== 0 || body.stdout.toString('utf8').trim() !== BARE_CAPTURE_IDS_MESSAGE) return null;
+    if (raw.code !== 0 || body.code !== 0) return null;
+    const text = body.stdout.toString('utf8').trim();
+    const marked = /^Capture document ids\n\nDigest-refresh-after: [01]:\S+$/.test(text);
+    if (!marked && text !== BARE_CAPTURE_IDS_MESSAGE) return null;
+    if (marked && lines.length === 0) continue;
+    // The one other change allowed is ids.json modified in place, an ordinary file before and after.
+    if (lines.length !== 1 || !/^:100644 100644 [0-9a-f]+ [0-9a-f]+ M\t/.test(lines[0] as string) || !(lines[0] as string).endsWith(`\t${IDS_FILE}`)) return null;
+    markerOnly = false;
   }
+  if (markerOnly) return [];
   const read = async (commit: string): Promise<unknown> => {
     const blob = await git.run(['cat-file', 'blob', `${commit}:${IDS_FILE}`], { okCodes: [0, 128] });
     if (blob.code !== 0) return null;
@@ -912,7 +956,14 @@ export async function digestOnlyIdsMove(ctx: RunContext, old: string, next: stri
       return null;
     }
   };
-  return digestOnlyIdsChange(await read(old), await read(next));
+  const world = ctx.live;
+  if (world === null) return null;
+  const before = await read(old);
+  const after = await read(next);
+  const linear = await fetchRef(git, `${ctx.names.refPrefix}/linear`);
+  if (linear === null || before === null || typeof before !== 'object') return null;
+  const blobs = await observedBlobs(git, linear, Object.keys(before));
+  return digestOnlyIdsChange(before, after, blobs, new PushedKey(world.engineApp.clientSecret, world.repository));
 }
 
 /**
@@ -926,6 +977,25 @@ function capturedNothing(capture: Record<string, unknown> | null | undefined, do
   if (capture['stopped'] !== undefined || capture['rebuiltIds'] !== undefined) return false;
   const leftOut = new Set((capture['leftOut'] as unknown[]).map((entry) => (entry !== null && typeof entry === 'object' ? (entry as Record<string, unknown>)['id'] : undefined)));
   return documents.every((id) => !leftOut.has(id));
+}
+
+/** The paths a sync run's report says it wrote to Linear: updated, created, restored or moved. */
+function writtenPaths(report: Record<string, unknown> | null | undefined): string[] {
+  const sync = report?.['sync'] as { updated?: string[]; created?: string[]; restored?: string[]; relocated?: Array<{ to: string }> } | null | undefined;
+  if (sync === null || sync === undefined) return [];
+  return [...new Set([...(sync.updated ?? []), ...(sync.created ?? []), ...(sync.restored ?? []), ...(sync.relocated ?? []).map((entry) => entry.to)])].sort();
+}
+
+/** The paths whose file on the tracked branch has no lint finding, or one that holds it back from Linear. */
+async function writtenWithoutNonBlockingFinding(ctx: RunContext, paths: readonly string[]): Promise<string[]> {
+  const git = await ctx.person();
+  await pullTracked(git, ctx);
+  const unexpected: string[] = [];
+  for (const path of paths) {
+    const findings = lintText(path, readFileSync(join(git.dir, path), 'utf8'));
+    if (findings.length === 0 || findings.some((finding) => LINT_RULE_BLOCKS[finding.rule])) unexpected.push(path);
+  }
+  return unexpected;
 }
 
 export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
@@ -942,8 +1012,10 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
         continue;
       }
       const actual = document.content ?? '';
-      // Linear stores a text it is sent without its final newline.
-      if (!sameAsFile(text, actual, path, s) && withoutFinalLineBreaks(expectedDocumentText(text, path, s)) !== actual) differing.push({ name: path, detail: `${path}: ${firstDifference(expectedDocumentText(text, path, s), actual)}` });
+      // Linear stores a text it is sent without its final newline, and drops formatting it does not hold: that
+      // comes back in the sync pull request, so until it is merged the file keeps it and the text is the same.
+      if (!sameAsFile(text, actual, path, s) && withoutFinalLineBreaks(expectedDocumentText(text, path, s)) !== actual
+        && !formattingLinearDrops(text, actual, path, s)) differing.push({ name: path, detail: `${path}: ${firstDifference(expectedDocumentText(text, path, s), actual)}` });
     }
     if (differing.length === 0) return ok('I1');
     // Every difference, kept in the run folder: the documents are archived at cleanup. A file that cannot be
@@ -1014,14 +1086,32 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
   },
 
   async I6(ctx) {
-    const before = (ctx.observations.get('refHistory') as Array<Record<string, string>> | undefined)?.at(-1) ?? {};
+    const { STEP_ACTIONS } = await import('./steps.ts');
+    let before = (ctx.observations.get('refHistory') as Array<Record<string, string>> | undefined)?.at(-1) ?? {};
+    // The first sync after an initial sync from git has its own work: it opens the format problems pull request for
+    // files left out for their Markdown, and takes in what Linear dropped of a file with a finding that does not hold
+    // it back (an aligned table's alignment), once. The runs settle first, within a bound: at most one of them writes
+    // documents to Linear, and only files whose findings all let them through. The no-change run after them must
+    // then write nothing.
+    if (ctx.live !== null && ctx.engine.results.at(-1)?.command === 'initial-sync') {
+      const settleFrom = ctx.engine.results.length;
+      try {
+        await (STEP_ACTIONS['run.settle'] as (c: RunContext, a: Record<string, unknown>) => Promise<void>)(ctx, {});
+      } catch (error) {
+        return bad('I6', `idempotence was not established: the runs after the initial sync did not settle (${error instanceof Error ? error.message : String(error)})`);
+      }
+      const writing = ctx.engine.results.slice(settleFrom).map((result) => writtenPaths(result.report)).filter((paths) => paths.length > 0);
+      if (writing.length > 1) return bad('I6', `idempotence was not established: ${writing.length} runs after the initial sync wrote documents (${writing.map((paths) => paths.join(', ')).join('; ')}); at most one may`);
+      const unexpected = writing.length === 0 ? [] : await writtenWithoutNonBlockingFinding(ctx, writing[0]!);
+      if (unexpected.length > 0) return bad('I6', `idempotence was not established: a run after the initial sync wrote files without a finding that lets them through: ${unexpected.join(', ')}`);
+      before = await snapshotRefs(ctx);
+    }
     const world = ctx.live;
     const trackedBefore = world === null ? undefined : await trackedTip(ctx);
     const pullRequestsBefore = world === null ? 0 : (await world.rest.pullRequests(`t/${ctx.names.runId}/`)).length;
     const proxy = ctx.proxy;
     const mutationsBefore = proxy?.counts().mutations ?? 0;
     const runsBefore = ctx.engine.results.length;
-    const { STEP_ACTIONS } = await import('./steps.ts');
     await (STEP_ACTIONS['run.sync'] as (c: RunContext, a: Record<string, unknown>) => Promise<void>)(ctx, {});
     const run = ctx.engine.results.length === runsBefore + 1 ? ctx.engine.results.at(-1) : undefined;
     if (run === undefined) return bad('I6', `idempotence was not established: expected one result for the no-change sync run, recorded ${ctx.engine.results.length - runsBefore}`);
@@ -1065,6 +1155,31 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
     for (const path of s.files.keys()) if (/(^|\/)README\.md$/.test(path)) readmes.set(path, s.files.get(path) as string);
     const folders = annotatedFolders(readmes);
     const problems: string[] = [];
+    // The oracle for where a file's document sits: the zone's files nested under their folders' pages.
+    const zones = new Map<string, ZoneNesting>();
+    const nestingOf = (path: string, zone: string): { parent: ParentFolder | null; title: string; inZone: (path: string) => string } | undefined => {
+      const inZone = (relative: string) => (zone === '' ? relative : `${zone}/${relative}`);
+      let nesting = zones.get(zone);
+      if (nesting === undefined) {
+        const paths = [...s.files.keys()].filter((file) => file.endsWith('.md') && owningFolder(file, folders)?.folder === zone);
+        nesting = nestZone(paths.map((file) => titleOf(file, zone) + '.md'), zone === '');
+        zones.set(zone, nesting);
+      }
+      const relative = `${titleOf(path, zone)}.md`;
+      const own = nesting.documents.get(relative) ?? nesting.folders.find((parent) => parent.text === relative);
+      if (own === undefined) return undefined;
+      const parent = own.parent === null ? null : (nesting.folders.find((folder) => folder.folder === own.parent) as ParentFolder);
+      return { parent, title: own.title, inZone };
+    };
+    /** Why a document is not under the page its folder gives it, if it is not. */
+    const parentProblem = (document: LinearDocument, nested: NonNullable<ReturnType<typeof nestingOf>>): string | undefined => {
+      if (nested.parent === null) return document.parentId === null ? undefined : 'it is nested, but its file is at the top of its folder';
+      const text = nested.parent.text === undefined ? undefined : s.ids.get(nested.inZone(nested.parent.text))?.id;
+      if (text !== undefined) return document.parentId === text ? undefined : `it is not under the page of ${nested.inZone(nested.parent.folder)}/`;
+      const page = document.parentId === null ? undefined : s.documents.get(document.parentId);
+      if (!isLive(page) || !pathFitsTitle(nested.parent.title, page.title, page.id)) return `it is not under a page titled for ${nested.inZone(nested.parent.folder)}/`;
+      return undefined;
+    };
     for (const path of s.files.keys()) {
       const entry = s.ids.get(path);
       if (entry === undefined) {
@@ -1076,8 +1191,18 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
       const document = s.documents.get(entry.id);
       const folder = owningFolder(path, folders);
       const state = documentState(document);
+      const nested = folder === null ? undefined : nestingOf(path, folder.folder);
+      const rawTitle = folder === null ? undefined : titleOf(path, folder.folder);
+      const rootDash = folder?.folder === '' && rawTitle?.startsWith('%2D') === true
+        && nested?.parent === null && nested.title.startsWith('-');
+      // A document still at the top level with its 1.0.x title path is in its place until the writer moves it:
+      // capture keeps such a document at its path.
+      const legacy = state === 'active' && rawTitle !== undefined && !rootDash && (document as LinearDocument).parentId === null
+        && pathFitsTitle(rawTitle, (document as LinearDocument).title, entry.id);
+      const parentWrong = state !== 'active' || nested === undefined || legacy ? undefined : parentProblem(document as LinearDocument, nested);
       if (state !== 'active') problems.push(`${path}: its document is ${state === 'missing' ? 'not in Linear' : state === 'trashed' ? "in Linear's trash" : 'archived'}`);
-      else if (folder !== null && !pathFitsTitle(titleOf(path, folder.folder), (document as LinearDocument).title, entry.id)) problems.push(`${path}: title differs from its path`);
+      else if (nested !== undefined && !legacy && !pathFitsTitle(nested.title, (document as LinearDocument).title, entry.id)) problems.push(`${path}: title differs from its path`);
+      else if (parentWrong !== undefined) problems.push(`${path}: ${parentWrong}`);
       else if (folder !== null) {
         // Live only: offline there is no world to name the document's place.
         const place = placeOf(ctx, document);
@@ -1085,7 +1210,16 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
         if (place !== null && place !== expected) problems.push(`${path}: its document is in ${place}, not in its folder's ${expected}`);
       }
     }
-    for (const path of s.ids.keys()) if (!s.files.has(path)) problems.push(`${path} is mapped but not a synchronized file`);
+    const withoutFiles = [...s.ids].filter(([path]) => !s.files.has(path));
+    if (withoutFiles.length > 0) {
+      const capture = ctx.engine.results.map(({report}) => report?.['capture'] as RunReport['capture'])
+        .findLast((capture) => capture?.ok === true);
+      const blocked = new Map(capture?.blocked.map(({path, id}) => [path, id]));
+      for (const [path, {id}] of withoutFiles) {
+        // A live blocked document can have an id entry to retain its mark before it has a file.
+        if (blocked.get(path) !== id || !isLive(s.documents.get(id))) problems.push(`${path} is mapped but not a synchronized file`);
+      }
+    }
     return problems.length === 0 ? ok('I7') : bad('I7', `${problems.length} problems: ${problems.slice(0, 10).join('; ')}`);
   },
 
@@ -1097,7 +1231,7 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
       const key = duplicateKey(document);
       seen.set(key, (seen.get(key) ?? 0) + 1);
     }
-    const duplicates = [...seen].filter(([, count]) => count > 1).map(([key]) => key.split(':').slice(1).join(':'));
+    const duplicates = [...seen].filter(([, count]) => count > 1).map(([key]) => key.split(':').slice(2).join(':'));
     return duplicates.length === 0 ? ok('I8') : bad('I8', `duplicate titles: ${duplicates.slice(0, 10).join(', ')}`);
   },
 
@@ -1112,9 +1246,10 @@ export const INVARIANT_CHECKS: Record<InvariantId, Check> = {
     const reports = ctx.engine.results.map((result) => result.report);
     const holds = reportedHoldChanges(reports);
     const notices = reportedConflictNotices(reports);
-    return budgetHolds(requests, written, runs, holds, notices)
+    const rereads = reportedHoldRereads(reports);
+    return budgetHolds(requests, written, runs, holds, notices, rereads)
       ? ok('I9')
-      : bad('I9', `${requests} requests for ${written} written documents, ${holds} suspended mark changes and ${notices} conflict notice changes in ${runs} runs (limit ${budgetLimit(written, runs, holds, notices)})`);
+      : bad('I9', `${requests} requests for ${written} written documents, ${holds} suspended mark changes and ${notices} conflict notice changes in ${runs} runs (limit ${budgetLimit(written, runs, holds, notices, rereads)})`);
   },
 };
 
@@ -1177,7 +1312,7 @@ export type CommentedDocument = Pick<LinearDocument, 'id' | 'title' | 'teamId' |
  */
 export type ScannedDocument = Omit<CommentedDocument, 'id' | 'bodies'> & { reason: 'project' | 'run prefix' | 'ownership record' };
 
-/** Canary tokens of the run's slice in run logs and summaries and, unless `summariesOnly`, in pull request texts and Linear comments. */
+/** Canary tokens of the run's slice in run logs and summaries and, unless `summariesOnly`, in pull request texts and Linear comments; the run's credentials masked. */
 export async function collectCanaryEvidence(ctx: RunContext, options: { summariesOnly: boolean }) {
   const world = ctx.live;
   const canaries = new Set<string>();
@@ -1238,7 +1373,14 @@ export async function collectCanaryEvidence(ctx: RunContext, options: { summarie
     ctx.observations.set('canary.remoteTexts', Object.fromEntries([...texts].filter(([source]) => source.startsWith('pull request #') || source.startsWith('comments on '))));
     ctx.observations.set('canary.documents', documents);
   }
-  return { canaries: [...canaries], texts: Object.fromEntries(texts), documents };
+  // The run's credentials are masked in every text kept; content canaries stay, so the night scan still finds them.
+  const secrets = evidenceSecrets(ctx);
+  const mask = (text: string) => maskSecrets(text, secrets);
+  return {
+    canaries: [...canaries],
+    texts: Object.fromEntries([...texts].map(([source, text]) => [source, mask(text)])),
+    documents: Object.fromEntries(Object.entries(documents).map(([id, document]) => [id, { ...document, title: mask(document.title) }])),
+  };
 }
 
 export async function canaryScan(ctx: RunContext, options: { summariesOnly: boolean }): Promise<CanaryHit[]> {
@@ -1317,15 +1459,22 @@ export async function commentsOf(
   }
 }
 
-/** The run's branches and state refs on the sandbox: ref → commit. */
-export async function snapshotRefs(ctx: RunContext): Promise<Record<string, string>> {
+/** The run's branches and state refs on the sandbox (ref → commit), and its tracked branch's commit apart, null when it has none. */
+async function readRunRefs(ctx: RunContext): Promise<{ snapshot: Record<string, string>; tracked: string | null }> {
   const world = ctx.live;
-  if (world === null) return {};
-  const refs = await world.sandbox.runRefs();
-  const snapshot = Object.fromEntries(refs.filter((ref) => ref.runId === ctx.names.runId && ref.ref !== `refs/heads/${ctx.names.trackedBranch}`).map((ref) => [ref.ref, ref.oid]));
+  if (world === null) return { snapshot: {}, tracked: null };
+  const own = (await world.sandbox.runRefs()).filter((ref) => ref.runId === ctx.names.runId);
+  const trackedRef = `refs/heads/${ctx.names.trackedBranch}`;
+  const snapshot = Object.fromEntries(own.filter((ref) => ref.ref !== trackedRef).map((ref) => [ref.ref, ref.oid]));
+  const tracked = own.find((ref) => ref.ref === trackedRef)?.oid ?? null;
   // Evidence only: a commit not kept leaves I4 to fetch it as before, so a failure here never fails the run.
-  await keepSeenCommits(world.sandbox, snapshot).catch((error: unknown) => ctx.log(`ref snapshot: commits not kept in the sandbox cache: ${(error as Error).message}`));
-  return snapshot;
+  await keepSeenCommits(world.sandbox, tracked === null ? snapshot : { ...snapshot, [trackedRef]: tracked }).catch((error: unknown) => ctx.log(`ref snapshot: commits not kept in the sandbox cache: ${(error as Error).message}`));
+  return { snapshot, tracked };
+}
+
+/** The run's branches and state refs on the sandbox, without its tracked branch: ref → commit. */
+export async function snapshotRefs(ctx: RunContext): Promise<Record<string, string>> {
+  return (await readRunRefs(ctx)).snapshot;
 }
 
 /**
@@ -1335,23 +1484,81 @@ export async function snapshotRefs(ctx: RunContext): Promise<Record<string, stri
  */
 export const REF_HISTORY_TIMES = 'refHistory.times';
 
-/** Starts `refHistory` (and `REF_HISTORY_TIMES`) afresh with a snapshot taken now. */
+/**
+ * Beside each `refHistory` snapshot, the tracked branch's commit read with
+ * it, null when there was none. `refHistory` leaves the tracked branch out:
+ * people's pushes move it, which I4 does not judge.
+ */
+export const REF_HISTORY_TRACKED = 'refHistory.tracked';
+
+/** Starts `refHistory` (and `REF_HISTORY_TIMES` and `REF_HISTORY_TRACKED`) afresh with a snapshot taken now. */
 export async function startRefHistory(ctx: RunContext): Promise<void> {
   ctx.observations.set('refHistory', []);
   ctx.observations.set(REF_HISTORY_TIMES, []);
+  ctx.observations.set(REF_HISTORY_TRACKED, []);
   await recordRefs(ctx);
 }
 
-/** Adds a snapshot taken now to `refHistory`, with the time it was taken. */
+/** Adds a snapshot taken now to `refHistory`, with the time it was taken and the tracked branch's commit. */
 export async function recordRefs(ctx: RunContext): Promise<void> {
   const at = Date.now();
-  const snapshot = await snapshotRefs(ctx);
+  const { snapshot, tracked } = await readRunRefs(ctx);
   const history = (ctx.observations.get('refHistory') as Array<Record<string, string>> | undefined) ?? [];
   const times = (ctx.observations.get(REF_HISTORY_TIMES) as number[] | undefined) ?? [];
+  const trackedTips = (ctx.observations.get(REF_HISTORY_TRACKED) as Array<string | null> | undefined) ?? [];
+  // A history begun without tracked tips (a run held before they were recorded) keeps its pairs aligned.
+  while (trackedTips.length < history.length) trackedTips.push(null);
   history.push(snapshot);
   times.push(at);
+  trackedTips.push(tracked);
   ctx.observations.set('refHistory', history);
   ctx.observations.set(REF_HISTORY_TIMES, times);
+  ctx.observations.set(REF_HISTORY_TRACKED, trackedTips);
+}
+
+/** The name of the standing check that every sync pull request head shares one merge base with the tracked branch. */
+export const ONE_MERGE_BASE = 'standing.oneMergeBase';
+
+/**
+ * The standing check of every scenario: at each `refHistory` snapshot (after
+ * every step and follow-up run), a sync branch the tracked branch has not
+ * taken in yet shares exactly one merge base with the tracked branch. More
+ * than one (a criss-cross) is a conflict for GitHub, though git merges it,
+ * and GitHub runs no pull request checks on it, so the pull request waits
+ * for good. A scenario that never had a sync branch passes it. A pair whose
+ * commits the sandbox cache cannot read, even after fetching them again, is
+ * logged and left out, as I4 leaves out moves it cannot read: a missing
+ * commit never stops the other checks.
+ */
+export async function oneMergeBase(ctx: RunContext): Promise<CheckOutcome> {
+  const world = ctx.live;
+  if (world === null) return ok(ONE_MERGE_BASE);
+  const history = (ctx.observations.get('refHistory') as Array<Record<string, string>> | undefined) ?? [];
+  const trackedTips = (ctx.observations.get(REF_HISTORY_TRACKED) as Array<string | null> | undefined) ?? [];
+  const syncRef = `refs/heads/${ctx.names.syncBranch}`;
+  const git = world.sandbox.cache;
+  const seen = new Set<string>();
+  // Snapshot 0 is the one before the first step; one follows every step and every follow-up run.
+  const where = (index: number) => `at ref snapshot ${index} of ${history.length - 1}`;
+  for (const [index, snapshot] of history.entries()) {
+    const head = snapshot[syncRef];
+    const tracked = trackedTips[index];
+    if (head === undefined || tracked === undefined || tracked === null || seen.has(`${head} ${tracked}`)) continue;
+    seen.add(`${head} ${tracked}`);
+    let bases: number;
+    try {
+      // Commits the snapshot could not keep are fetched again while the remote still has them.
+      await keepSeenCommits(world.sandbox, { head, tracked }).catch(() => undefined);
+      if ((await git.run(['merge-base', '--is-ancestor', head, tracked], { okCodes: [0, 1] })).code === 0) continue;
+      // Exit 1 with no output: no common base at all, which GitHub cannot merge either.
+      bases = (await git.run(['merge-base', '--all', tracked, head], { okCodes: [0, 1] })).stdout.toString('utf8').split('\n').filter(Boolean).length;
+    } catch (error) {
+      ctx.log(`${ONE_MERGE_BASE} ${where(index)}: the sync branch ${head} and the tracked branch ${tracked} could not be read, so this pair is left out: ${(error as Error).message}`);
+      continue;
+    }
+    if (bases !== 1) return bad(ONE_MERGE_BASE, `${where(index)}: the sync branch ${head} has ${bases} merge bases with the tracked branch ${tracked}`);
+  }
+  return ok(ONE_MERGE_BASE);
 }
 
 /**
@@ -1433,6 +1640,8 @@ export async function runChecks(ctx: RunContext): Promise<CheckOutcome[]> {
       else throw error;
     }
   }
+  // Every scenario, whatever invariants it declares: no sync branch ever waited with a criss-cross.
+  outcomes.push(await oneMergeBase(ctx));
   // I6 ran the sync once more: assertions read the world as it is now.
   refreshView(ctx);
   for (const assertion of ctx.scenario.checks.assertions) {

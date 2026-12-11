@@ -24,6 +24,36 @@ export interface SignedRepair {
   images: ReadonlyArray<{ image: number; total: number; line: number }>;
 }
 
+/**
+ * The merge bases the suspended lane recorded for its head: the tracked commit it last merged, the `linear` commit it
+ * last took in, and the view of that commit it read when the hooks repaired it (none when it read the commit itself).
+ */
+export interface LaneBases {
+  tracked: Oid;
+  linear: Oid;
+  view?: Oid;
+}
+
+/** Lane bases as the state records them for a head of the suspended branch, with their signature. */
+export interface LaneBasesRecord {
+  head: Oid;
+  bases: LaneBases;
+  mac?: string;
+}
+
+/** The fields of a suspension episode its signature covers: all of them but the signature itself. */
+export interface SignedEpisode {
+  noticeId: string;
+  head?: Oid;
+  pushed?: Oid;
+  pushedMac?: string;
+  paths: readonly string[];
+  checks: readonly string[];
+  timedOut?: readonly string[];
+  edited?: true;
+  editedFiles?: readonly string[];
+}
+
 /** A signature's form in the state. */
 export const PUSHED_MAC = /^[0-9a-f]{64}$/;
 
@@ -81,6 +111,16 @@ export class PushedKey {
     return timingSafeEqual(Buffer.from(this.observationMac(tree, parents, text), 'hex'), Buffer.from(mac, 'hex'));
   }
 
+  /** Bind capture checkpoints to this repository and the `ids` commit that records them. */
+  idsTrailersMac(tree: Oid, parents: readonly Oid[], text: string): string {
+    return createHmac('sha256', this.#key).update(JSON.stringify(['ids-trailers-v1', this.#repository, tree, parents, text])).digest('hex');
+  }
+
+  verifiesIdsTrailers(tree: Oid, parents: readonly Oid[], text: string, mac: string): boolean {
+    if (!PUSHED_MAC.test(mac)) return false;
+    return timingSafeEqual(Buffer.from(this.idsTrailersMac(tree, parents, text), 'hex'), Buffer.from(mac, 'hex'));
+  }
+
   /**
    * The signature of a pull repair the sync recorded: the document's path and
    * id, the observation commit it came from, the observed bytes it applies to
@@ -109,6 +149,67 @@ export class PushedKey {
   verifiesWritten(path: string, id: string, hash: string, observedDigest: string, mac: unknown): boolean {
     if (typeof mac !== 'string' || !PUSHED_MAC.test(mac)) return false;
     return timingSafeEqual(Buffer.from(this.writtenMac(path, id, hash, observedDigest), 'hex'), Buffer.from(mac, 'hex'));
+  }
+
+  /**
+   * The signature of a release the sync recorded when a suspended batch merged: the document's id, the `linear`
+   * commit the released paths take as their merge base, those paths and the tracked head the batch merged as,
+   * bound to this repository (see `release-provenance.ts`).
+   */
+  releaseMac(id: string, base: Oid, paths: readonly string[], head: Oid): string {
+    return createHmac('sha256', this.#key).update(JSON.stringify(['release-v1', this.#repository, id, base, paths, head])).digest('hex');
+  }
+
+  verifiesRelease(id: string, base: Oid, paths: readonly string[], head: Oid, mac: unknown): boolean {
+    if (typeof mac !== 'string' || !PUSHED_MAC.test(mac)) return false;
+    return timingSafeEqual(Buffer.from(this.releaseMac(id, base, paths, head), 'hex'), Buffer.from(mac, 'hex'));
+  }
+
+  /**
+   * The signed record of the suspended lane's bases for `head` on `ref`: the merge bases decide which Linear edits the
+   * lane still has to take in, and the release signs the Linear one (see `suspended.ts`).
+   */
+  laneBases(ref: string, head: Oid, bases: LaneBases): Required<LaneBasesRecord> {
+    const copy: LaneBases = { tracked: bases.tracked, linear: bases.linear, ...(bases.view === undefined ? {} : { view: bases.view }) };
+    return { head, bases: copy, mac: this.#laneBasesMac(ref, head, copy) };
+  }
+
+  /** The record, when the sync signed it for `ref`; none for a record without a valid signature. */
+  verifiedLaneBases(ref: string, record: LaneBasesRecord | undefined): { head: Oid; bases: LaneBases } | undefined {
+    if (record?.mac === undefined || !PUSHED_MAC.test(record.mac)) return undefined;
+    const expected = Buffer.from(this.#laneBasesMac(ref, record.head, record.bases), 'hex');
+    return timingSafeEqual(expected, Buffer.from(record.mac, 'hex')) ? { head: record.head, bases: record.bases } : undefined;
+  }
+
+  /**
+   * The signature of a document's suspension episode on the lane `ref`: every field of it, bound to the document's id
+   * rather than its path, so the episode keeps it while capture renames the document or keeps its entry after a
+   * removal (see `suspended.ts`).
+   */
+  episodeMac(ref: string, id: string, episode: SignedEpisode): string {
+    const list = (value: readonly string[] | undefined) => value === undefined ? null : [...value];
+    return createHmac('sha256', this.#key).update(JSON.stringify(['episode-v1', this.#repository, ref, id, episode.noticeId, episode.head ?? null,
+      episode.pushed ?? null, episode.pushedMac ?? null, [...episode.paths], [...episode.checks], list(episode.timedOut), episode.edited === true,
+      list(episode.editedFiles)])).digest('hex');
+  }
+
+  verifiesEpisode(ref: string, id: string, episode: SignedEpisode & { mac?: unknown }): boolean {
+    if (typeof episode.mac !== 'string' || !PUSHED_MAC.test(episode.mac)) return false;
+    return timingSafeEqual(Buffer.from(this.episodeMac(ref, id, episode), 'hex'), Buffer.from(episode.mac, 'hex'));
+  }
+
+  /** Bind a Linear body digest to its path, document and recorded file version. */
+  observedMac(path: string, id: string, blob: Oid, digest: string): string {
+    return createHmac('sha256', this.#key).update(JSON.stringify(['observed-v1', this.#repository, path, id, blob, digest])).digest('hex');
+  }
+
+  verifiesObserved(path: string, id: string, blob: Oid, digest: string, mac: unknown): boolean {
+    if (typeof mac !== 'string' || !PUSHED_MAC.test(mac)) return false;
+    return timingSafeEqual(Buffer.from(this.observedMac(path, id, blob, digest), 'hex'), Buffer.from(mac, 'hex'));
+  }
+
+  #laneBasesMac(ref: string, head: Oid, bases: LaneBases): string {
+    return createHmac('sha256', this.#key).update(JSON.stringify(['lane-bases-v1', this.#repository, ref, head, bases.tracked, bases.linear, bases.view ?? null])).digest('hex');
   }
 
   #mac(ref: string, head: Oid): string {

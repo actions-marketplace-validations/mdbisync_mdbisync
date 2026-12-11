@@ -16,10 +16,11 @@ import { runCli } from '../cli.ts';
 import { assertWritesMatchWorld, markWorld } from '../run/test-helpers.ts';
 import { INCOMPLETE_EXIT_CODE, NO_STATE_EXIT_CODE } from '../commands.ts';
 import { type RunReport } from '../run/finish.ts';
-import { Git, UPLOADS_REBUILDING, UPLOADS_REBUILT } from '../state/index.ts';
-import { type FakeWorld, GITHUB_API, LINEAR_API, fakeFetch, fakeWorld, touch } from '../setup/test-helpers.ts';
-import { type Fixture, IDENTITY, createFixture, remoteRef, mergeOnGitHub } from '../state/test-helpers.ts';
+import { Git, type IdEntry, UPLOADS_REBUILDING, UPLOADS_REBUILT } from '../state/index.ts';
+import { type FakeWorld, GITHUB_API, LINEAR_API, copyWorld, fakeFetch, fakeWorld, touch } from '../setup/test-helpers.ts';
+import { type Fixture, IDENTITY, TEST_PUSHED_KEY, copyFixture, createFixture, remoteRef, mergeOnGitHub } from '../state/test-helpers.ts';
 import { MERGE_RECORD_MESSAGE } from './write.ts';
+import { observedBlobs, verifiedObservedDigest } from './recorded.ts';
 
 const CANARY = 'kx-0e5b7a31';
 const PRE_COMMIT = `repos:
@@ -65,27 +66,45 @@ describe('sync: lost state and deleted branches', () => {
 
   /** Seeds the remote, one commit per tree, and runs initial sync and the runs that settle it. */
   async function start(seeds: ReadonlyArray<Record<string, string | Buffer>>) {
-    fixture = await createFixture();
-    for (const seed of seeds) await fixture.seed(seed);
-    cwd = (await fixture.clone('engine')).dir;
+    const standard = seeds.length === 1 && seeds[0] === TREE;
+    fetchOverride = undefined;
+    movedByOthers = [];
+    if (standard && seeded !== undefined) {
+      fixture = await copyFixture(seeded.fixture);
+      world = copyWorld(seeded.world);
+      // As `settle` left them: every check passes.
+      passAllChecks();
+    } else {
+      fixture = await createFixture();
+      for (const seed of seeds) await fixture.seed(seed);
+      await fixture.clone('engine');
+      await new Git(fixture.root).run(['clone', '--quiet', fixture.url, join(fixture.root, 'person')]);
+      world = fakeWorld();
+      world.github.checks = new Map();
+      world.github.merge = mergeOnRemote;
+    }
+    cwd = join(fixture.root, 'engine');
     personDir = join(fixture.root, 'person');
-    await new Git(fixture.root).run(['clone', '--quiet', fixture.url, personDir]);
     person = new Git(personDir, {
       GIT_AUTHOR_NAME: IDENTITY.name,
       GIT_AUTHOR_EMAIL: IDENTITY.email,
       GIT_COMMITTER_NAME: IDENTITY.name,
       GIT_COMMITTER_EMAIL: IDENTITY.email,
     });
-    world = fakeWorld();
-    fetchOverride = undefined;
-    movedByOthers = [];
-    world.github.checks = new Map();
-    world.github.merge = mergeOnRemote;
+    if (standard && seeded !== undefined) return;
     const initial = await cli('initial-sync', { MDBISYNC_DIRECTION: 'git-to-linear', MDBISYNC_CONFIRM: 'true' });
     assert.equal(initial.result.exitCode, 0, initial.result.stderr);
     // Settle: Linear's form of the initial text reaches the tracked branch and the state converges.
     await settle();
+    if (standard) {
+      // The checks `settle` passes are a proxy, which a copy cannot hold; a copy passes them again instead.
+      world.github.checks = new Map();
+      seeded = { fixture: await copyFixture(fixture), world: copyWorld(world) };
+      passAllChecks();
+    }
   }
+  /** The repositories and world after `start([TREE])`: built (and checked) by the first test that needs them, copied for each later one. */
+  let seeded: { fixture: Fixture; world: FakeWorld } | undefined;
 
   beforeEach(() => start([TREE]));
   afterEach(() => fixture.cleanup());
@@ -143,10 +162,19 @@ describe('sync: lost state and deleted branches', () => {
 
   const rev = (spec: string) => fixture.remote.text(['rev-parse', spec]);
   const show = async (spec: string) => (await fixture.remote.run(['show', spec])).stdout.toString('utf8');
+  const rawIds = async (): Promise<Record<string, IdEntry>> => JSON.parse(await show(`${STATE('ids')}:ids.json`)) as Record<string, IdEntry>;
   const ids = async () => {
-    const entries = JSON.parse(await show(`${STATE('ids')}:ids.json`)) as Record<string, { id: string; observedDigest?: string }>;
-    for (const entry of Object.values(entries)) delete entry.observedDigest;
+    const entries = await rawIds();
+    for (const entry of Object.values(entries)) {
+      delete entry.observedDigest;
+      delete entry.observedMac;
+    }
     return entries;
+  };
+  /** `folders.json`: the pages of folders without a text, which have no file of their own. */
+  const folderPages = async (): Promise<Record<string, { id: string }>> => {
+    const text = await fixture.remote.run(['show', `${STATE('ids')}:folders.json`]).then((shown) => shown.stdout.toString('utf8'), () => '{}');
+    return JSON.parse(text) as Record<string, { id: string }>;
   };
   const live = () => world.linear.documents.filter((document) => document.trashed !== true && document.archivedAt === undefined);
 
@@ -177,9 +205,9 @@ describe('sync: lost state and deleted branches', () => {
       const plain = (value: string) => value.replace(/\]\([^)]*\)/g, '](…)').replace(/\]\(<[^>]*>\)/g, '](…)');
       assert.equal(plain(document.content ?? ''), plain(body), `${path}: content`);
     }
-    const keys = live().map((d) => `${d.projectId ?? d.teamId}/${d.title}`);
+    const keys = live().map((d) => `${d.projectId ?? d.teamId}/${d.parentDocumentId ?? ''}/${d.title}`);
     assert.equal(new Set(keys).size, keys.length, 'duplicate documents');
-    assert.equal(live().length, Object.keys(map).length, 'a live document without an id');
+    assert.equal(live().length, Object.keys(map).length + Object.keys(await folderPages()).length, 'a live document without an id');
   }
 
   /** One more run writes nothing and moves no ref. */
@@ -245,6 +273,11 @@ describe('sync: lost state and deleted branches', () => {
     assert.deepEqual(run.writes, []);
     assert.deepEqual(run.report.capture?.rebuiltIds, { matched: Object.keys(before).length, files: Object.keys(before).length + unmatched });
     assert.deepEqual(await ids(), before, 'every path has its old id again');
+    const rebuilt = await rawIds();
+    const blobs = await observedBlobs(fixture.remote, await rev(STATE('linear')), Object.keys(rebuilt));
+    for (const [path, entry] of Object.entries(rebuilt)) {
+      if (entry.observedMac !== undefined) assert.ok(verifiedObservedDigest(TEST_PUSHED_KEY, path, blobs.get(path), entry), path);
+    }
     await settle();
     assert.deepEqual(await ids(), before);
     assert.deepEqual(await paths(), files, 'no second file');
@@ -256,7 +289,7 @@ describe('sync: lost state and deleted branches', () => {
     await commit({ 'eng/media/diagram.png': null });
     const left = await sync();
     assert.equal(left.result.exitCode, 0, left.result.stderr);
-    assert.deepEqual(left.writes, []);
+    assert.deepEqual(left.writes, ['POST /pulls']);
     assert.deepEqual(left.report.sync?.leftOut, [
       { path: 'eng/notes/chart.md', rules: ['image-file-missing'] },
       { path: 'eng/notes/diagram.md', rules: ['image-file-missing'] },
@@ -554,6 +587,27 @@ describe('sync: lost state and deleted branches', () => {
     await assertQuiet();
   });
 
+  it('L5-13: a folder\'s page and its document trashed in Linear while the ids ref was lost are removed, not created again', async () => {
+    const before = await ids();
+    const documents = world.linear.documents.length;
+    const notes = world.linear.documents.find((document) => document.id === before['eng/backend/notes.md']?.id)!;
+    const page = world.linear.documents.find((document) => document.id === notes.parentDocumentId)!;
+    assert.ok(page !== undefined, 'the folder has a page');
+    await fixture.remote.run(['update-ref', '-d', STATE('ids')]);
+    for (const document of [page, notes]) {
+      document.trashed = true;
+      document.archivedAt = new Date().toISOString();
+      touch(document);
+    }
+
+    await settle();
+    assert.equal((await ids())['eng/backend/notes.md'], undefined);
+    assert.equal((await fixture.remote.run(['cat-file', '-e', 'refs/heads/main:eng/backend/notes.md'], { okCodes: [0, 128] })).code, 128, 'the file is removed');
+    assert.equal(world.linear.documents.length, documents, 'nothing is created');
+    await assertConverged();
+    await assertQuiet();
+  });
+
   it('L5-15: a lost linear ref: the sync refuses and asks for initial sync, which restores it', async () => {
     const documents = structuredClone(world.linear.documents);
     await fixture.remote.run(['update-ref', '-d', STATE('linear')]);
@@ -622,7 +676,8 @@ describe('sync: lost state and deleted branches', () => {
 
   it('L5-18: a sync branch deleted by a person is recreated from linear by the next run', async () => {
     // A Linear edit goes to the tracked branch through a sync pull request, which makes the branch.
-    const notes = world.linear.documents.find((document) => document.title === 'backend/notes')!;
+    const notesId = (await ids())['eng/backend/notes.md']!.id;
+    const notes = world.linear.documents.find((document) => document.id === notesId)!;
     notes.content = `# Notes\n\nFirst paragraph, edited in Linear. ${CANARY}`;
     touch(notes);
     await settle();
@@ -641,7 +696,8 @@ describe('sync: lost state and deleted branches', () => {
 
   it('L5-18: a sync branch deleted while its pull request waits: the next run recreates it and opens a new pull request; nothing lost', async () => {
     world.github.checks = new Map();
-    const notes = world.linear.documents.find((document) => document.title === 'backend/notes')!;
+    const notesId = (await ids())['eng/backend/notes.md']!.id;
+    const notes = world.linear.documents.find((document) => document.id === notesId)!;
     notes.content = `# Notes\n\nFirst paragraph, edited in Linear. ${CANARY}`;
     touch(notes);
     const opened = await sync();
@@ -670,7 +726,7 @@ describe('sync: lost state and deleted branches', () => {
     const after = await ids();
     assert.ok(!Object.values(after).some((entry) => entry.id === gone), 'the id is no longer mapped');
     assert.equal(await remoteRef(fixture, 'refs/heads/main').then(async (tip) => (await fixture.remote.run(['cat-file', '-e', `${tip}:eng/notes/review.md`], { okCodes: [0, 128] })).code), 128, 'the file is removed from the tracked branch');
-    assert.equal(world.linear.documents.length, Object.keys(before).length - 1, 'nothing is created in its place');
+    assert.equal(world.linear.documents.length, Object.keys(before).length + Object.keys(await folderPages()).length - 1, 'nothing is created in its place');
     await assertConverged();
     await assertQuiet();
   });

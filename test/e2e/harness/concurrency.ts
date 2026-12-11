@@ -36,7 +36,7 @@ export const AUDITED_SUBJECTS: ReadonlySet<string> = new Set([
   'documents.body', 'linear.body', 'record.kind', 'pullRequests.created', 'pullRequests.author', 'pullRequests.mergeKind',
   'documents.newLocation', 'expected.annotationLocation', 'ids.newPathRecorded',
   'documents.title', 'expected.pathTitle', 'documents.id', 'documents.comments', 'documents.newIdDiffers',
-  'capture.ref', 'tracked.body', 'tracked.frontMatter', 'tracked.createdPath', 'tracked.movedPath', 'ids.documentId',
+  'capture.ref', 'tracked.body', 'tracked.frontMatter', 'tracked.createdPath', 'tracked.movedPath', 'tracked.renamedPath', 'ids.documentId',
 ]);
 
 /** The audited contracts: scenario id → digest of the spec that was audited. */
@@ -52,8 +52,8 @@ const AUDITED: Readonly<Record<string, string>> = {
   'L2-07': 'e6e0fa7a0be3bb1ee5435f92ad90da780259c57e814488c975e843947c5cb4c4',
   'L2-11': '6dbd8af6607052a7914e1e8852d0f24e94e1209588329a441cd57749f71313ff',
   'L2-20': '09e7da95f02b08e2a0c6306a8dfd8a4f107f26a8bb95cf53141a7428a307fc23',
-  'L2-21': 'e91c6dd8126f81f7c4597a073a6564daee0d4045fa2e3e98ef8ccb3014e62e15',
-  'L2-23': 'bd4772562d30ade4b10761460e507788cf20b10d7502be070b742be1fc123282',
+  'L2-21': 'bfa4b5474673317f4773e0920e041d6aa0d32d4bae890b53dc46d8e07595cfaf',
+  'L2-23': 'b2c46d829acce3f1ed84e3f927bd25492b045e563540e02e499630d3af82e67e',
 };
 
 /** SHA-256 of the spec as canonical JSON (object keys sorted, array order kept). */

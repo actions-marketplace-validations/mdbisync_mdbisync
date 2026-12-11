@@ -12,10 +12,11 @@ import { contentTypeOf, destinations, resolveTarget } from '../../../src/initial
 import { isRegularFile, MARKDOWN_EXTENSION } from '../../../src/mapping/index.ts';
 import { DEFAULT_STATE_CONFIG, Git, GitLfsMissingError, lfsReader, lfsRemote, listTree, parseLfsPointer, readBlobs, readIds, requireGitLfs, type LfsRead } from '../../../src/state/index.ts';
 import { CheckpointControl } from './checkpoints.ts';
+import { maskSecrets, stderrTail, type EngineResult } from './engine.ts';
 import { REF_MOVES, runChecks, snapshotRefs, recordRefs, startRefHistory, bodyOf, titleOf } from './checks.ts';
 import type { LinearApp, TestConfig } from './config.ts';
-import type { LiveWorld, RunContext } from './context.ts';
-import { annotatedFolders, CORPUS_DIR, inheritedTeam, owningFolder, readAnnotation, type Manifest, type RunTree } from './corpus.ts';
+import { evidenceSecrets, type LiveWorld, type RunContext } from './context.ts';
+import { annotatedFolders, CORPUS_DIR, heldBack, inheritedTeam, owningFolder, readAnnotation, type Manifest, type RunTree } from './corpus.ts';
 import { startFaultProxy } from './fault-proxy.ts';
 import { runScheduled } from './schedule.ts';
 import { BudgetBlockedError, budgetFromStatus, estimate, MAX_ADMISSION, type Governor } from './governor.ts';
@@ -27,7 +28,7 @@ import { LinearWorld, editorClient, type Project, type Team } from './linear-wor
 import { acquireLock, LockTimeoutError, registerRun, type Lock } from './locks.ts';
 import { OwnershipLedger, readOwnership, type WriteObserver } from './ownership.ts';
 import { retryGitHubCleanup } from './cleanup-retry.ts';
-import { blockedBySetupStop, classify, EnvBlockedError, ProductError, type CheckOutcome, type ScenarioResult } from './results.ts';
+import { blockedBySetupStop, classify, EnvBlockedError, ProductError, SetupInitialSyncError, type CheckOutcome, type ScenarioResult } from './results.ts';
 import { finishPersonClone } from './person-git.ts';
 import { assertCurrentCorpus } from './corpus-drift.ts';
 import { CorpusMissingError, hookEnv, installHooks, Sandbox } from './sandbox.ts';
@@ -55,6 +56,23 @@ export function setupTimeoutMs(slice: Scenario['slice']): number {
 }
 /** How long a setup past its deadline gets to stop before cleanup runs anyway. */
 export const SETUP_STOP_MS = 2 * 60_000;
+
+const SETUP_INITIAL_SYNC_PHASE = 'initial sync';
+const SETUP_VERIFY_INITIAL_SYNC_PHASE = 'verify initial sync';
+
+/** The deadline fails the gate when it interrupts setup's initial sync. */
+export function setupDeadlineError(phase: string, timeoutMs: number, creditedMs: number, engine: RunContext['engine']): EnvBlockedError {
+  const reason = `setup did not finish within ${timeoutMs / 60_000} minutes (last phase: ${phase}${creditedMs >= 60_000 ? `; not counted: ${Math.round(creditedMs / 60_000)} minutes waiting for held team zones` : ''})`;
+  if (phase === SETUP_VERIFY_INITIAL_SYNC_PHASE) return new SetupInitialSyncError(reason);
+  if (phase === SETUP_INITIAL_SYNC_PHASE) {
+    // The step can still be reading a post-run snapshot after the engine has succeeded.
+    const run = engine.setupInitialSyncIndex === undefined ? undefined : engine.results[engine.setupInitialSyncIndex];
+    if (run === undefined || run.timedOut || run.signal !== null || run.exitCode !== 0 || run.report?.['ok'] !== true) {
+      return new SetupInitialSyncError(reason);
+    }
+  }
+  return new EnvBlockedError(reason);
+}
 
 /** Census must succeed and leave room for every planned team-zone document. */
 export async function requireZoneCapacity(world: Pick<LinearWorld, 'zoneUsage'>, teamId: string, planned: number): Promise<{ active: number; trashed: number }> {
@@ -167,6 +185,17 @@ export interface RunnerDeps {
   outDir: string;
   expectedRed: ReadonlySet<string>;
   log: (line: string) => void;
+  /** Every Linear token the harness's own app clients minted in this process; masked in the run's output. */
+  appTokens?: () => readonly string[];
+}
+
+/** The credentials of the test configuration, which no run output may show: a password in the sandbox's Git URL included. */
+export function configSecrets(config: TestConfig): string[] {
+  // As the URL spells it and decoded, as a Git message may quote either.
+  const urlPassword = URL.parse(config.gitUrl ?? '')?.password ?? '';
+  let decoded = urlPassword;
+  try { decoded = decodeURIComponent(urlPassword); } catch { /* not percent-encoded text: the spelled form is enough */ }
+  return [...config.linearApps.map((app) => app.clientSecret), ...Object.values(config.editors), config.githubApp?.privateKey ?? '', urlPassword, decoded].filter((secret) => secret !== '');
 }
 
 function appFor(deps: Pick<RunnerDeps, 'config'>, name: string): LinearApp {
@@ -194,7 +223,7 @@ function projectTeams(readmes: ReadonlyMap<string, string>): Map<string, string>
  * they are known (a held run saved them).
  */
 export async function liveWorld(
-  deps: Pick<RunnerDeps, 'config' | 'appClients' | 'teams'>,
+  deps: Pick<RunnerDeps, 'config' | 'appClients' | 'teams' | 'appTokens'>,
   appName: string,
   parts: {
     sandbox: Sandbox;
@@ -219,7 +248,7 @@ export async function liveWorld(
   // Links between synchronized documents are written as document URLs of this workspace.
   const documentUrlBase = parts.known?.documentUrlBase
     ?? `https://linear.app/${(await appClient.request<{ organization: { urlKey: string } }>('Organization', 'query', 'query Organization { organization { urlKey } }')).organization.urlKey}/document`;
-  const outputSecrets = new Set([parts.token.token, ...config.linearApps.map((app) => app.clientSecret), ...Object.values(config.editors), config.githubApp?.privateKey ?? '']);
+  const outputSecrets = new Set([parts.token.token, ...configSecrets(config)]);
   const getToken = parts.token.getToken === undefined ? undefined : async () => {
     const token = await parts.token.getToken!();
     outputSecrets.add(token);
@@ -227,6 +256,7 @@ export async function liveWorld(
   };
   return {
     outputSecrets,
+    ...(deps.appTokens === undefined ? {} : { appTokens: deps.appTokens }),
     sandbox: parts.sandbox,
     rest: new SandboxRest(config, getToken ?? parts.token.token),
     ...(getToken === undefined ? {} : { getGithubToken: getToken }),
@@ -368,9 +398,9 @@ async function setupLive(ctx: RunContext, deps: RunnerDeps, appName: string, loc
   }
   // Census is required before writes while all selected zones are leased.
   const trash: Record<string, { before: number; after?: number }> = {};
-  const synced = new Set(manifest.files.filter((file) => file.synced && file.class !== 'lint-error').map((file) => file.path));
+  const synced = new Set(manifest.files.filter((file) => file.synced && !heldBack(file)).map((file) => file.path));
   const folders = annotatedFolders(readmes);
-  const additions = ctx.scenario.steps.reduce((count, step) => count + (['git.add', 'git.copy', 'linear.create'].includes(`${step.kind}.${step.action}`) ? 1 : 0), 0);
+  const additions = ctx.scenario.steps.filter((step) => ['git.add', 'git.copy', 'linear.create', 'linear.create-page'].includes(`${step.kind}.${step.action}`)).length;
   ctx.observations.set('zone.trash', trash);
   for (const key of tree.teams) {
     const planned = [...tree.paths].filter(([target, source]) => {
@@ -410,11 +440,92 @@ export async function setupState(ctx: RunContext, live: LiveWorld, tools: Fixtur
   await prepareFixtures(ctx, live, 'beforeSync', tools);
   if (state === 'linear-seeded') await seedLinear(ctx, live);
   if (state === 'converged' || state === 'conflicted') {
-    await tools.runStep(ctx, { kind: 'run', action: 'initial-sync', args: { direction: 'git-to-linear', confirm: true } });
+    ctx.phase(SETUP_INITIAL_SYNC_PHASE);
+    const before = ctx.engine.results.length;
+    ctx.engine.setupInitialSyncIndex = before;
+    try {
+      await tools.runStep(ctx, { kind: 'run', action: 'initial-sync', args: { direction: 'git-to-linear', confirm: true } });
+    } catch (error) {
+      // The setup deadline accounts for an aborted step. For a recorded run,
+      // check whether the sync itself failed before propagating a step error.
+      if (ctx.signal.aborted) throw error;
+      const runs = ctx.engine.results.slice(before);
+      const run = runs.at(-1);
+      const secrets = evidenceSecrets({ live, proxy: ctx.proxy });
+      if (run === undefined) throw new SetupInitialSyncError(maskSecrets(error instanceof Error ? error.message : String(error), secrets));
+      if (error instanceof EnvBlockedError && run.exitCode !== 0) {
+        throw new SetupInitialSyncError(`${maskSecrets(error.message, secrets)}; ${setupRunDiagnostics(run, secrets)}`);
+      }
+      ctx.phase(SETUP_VERIFY_INITIAL_SYNC_PHASE);
+      await requireSetupSync(ctx, live, runs);
+      throw error;
+    } finally {
+      delete ctx.engine.setupInitialSyncIndex;
+    }
+    ctx.phase(SETUP_VERIFY_INITIAL_SYNC_PHASE);
+    await requireSetupSync(ctx, live, ctx.engine.results.slice(before));
+    ctx.phase('setup after initial sync');
     await prepareFixtures(ctx, live, 'afterSync', tools);
   }
   if (state === 'conflicted') await openSetupConflict(ctx, tools);
   await endSetup(ctx, live);
+}
+
+/**
+ * Stops setup as env-blocked when its initial sync did not succeed: it ended
+ * with a non-zero exit (a `state-moved` stop, a crash), wrote no report or
+ * recorded no `linear` state ref. The scenario's syncs would only stop with
+ * `initial-sync-required`, and its checks would report a failed setup as the
+ * product's. The reason, which the run's log and result keep, names the run's
+ * exit code and the end of its stderr; the run's engine directory keeps the
+ * rest (`exit.json`, `engine.stderr`).
+ */
+async function requireSetupSync(ctx: RunContext, live: LiveWorld, runs: readonly EngineResult[]): Promise<void> {
+  const evidence = { live, proxy: ctx.proxy };
+  let unreadable: string | undefined;
+  const failure = await setupSyncFailure(runs, async () => {
+    try { return (await live.sandbox.runRefs()).some((ref) => ref.ref === `${ctx.names.refPrefix}/linear`); }
+    catch (error) {
+      // The first line of git's error, masked and bounded: not the whole command.
+      unreadable = maskSecrets(String((error as Error).message), evidenceSecrets(evidence)).split('\n')[0]!.slice(0, 300);
+      return false;
+    }
+  });
+  if (failure === null) return;
+  const secrets = evidenceSecrets(evidence);
+  const reason = unreadable === undefined ? `setup's initial sync did not succeed: ${maskSecrets(failure, secrets)}` : `setup could not read the run's state refs after its initial sync (${unreadable})`;
+  throw new SetupInitialSyncError(`${reason}; ${setupStderr(runs.at(-1), secrets)}`);
+}
+
+/** The end of a setup engine run's stderr, masked, for a reason that stops setup. */
+function setupStderr(run: EngineResult | undefined, secrets: readonly string[]): string {
+  const stderr = run === undefined ? '' : stderrTail(run.stderr, secrets);
+  return stderr === '' ? 'stderr was empty' : `stderr: ${stderr}`;
+}
+
+/** A setup engine run's exit and the end of its stderr, for a reason that stops setup for another cause. */
+function setupRunDiagnostics(run: EngineResult, secrets: readonly string[]): string {
+  return `the initial sync ${endingOf(run)}; ${setupStderr(run, secrets)}`;
+}
+
+function endingOf(run: EngineResult): string {
+  return run.timedOut ? 'ran out of time' : run.signal !== null ? `was killed by ${run.signal}` : `exited with ${String(run.exitCode)}`;
+}
+
+/** Why a setup's initial sync (its recorded `runs`) did not succeed, or null when it did. `linearRef` reads whether the run's `linear` state ref exists. */
+export async function setupSyncFailure(runs: readonly EngineResult[], linearRef: () => Promise<boolean>): Promise<string | null> {
+  if (runs.length !== 1 || runs[0]!.command !== 'initial-sync') return `setup recorded ${runs.length} engine run(s) (${runs.map((run) => run.command).join(', ') || 'none'}), not one initial sync`;
+  const run = runs[0]!;
+  const report = run.report;
+  const initial = report?.['initialSync'] as Record<string, unknown> | null | undefined;
+  const code = typeof report?.['code'] === 'string' ? report['code'] : typeof initial?.['code'] === 'string' ? initial['code'] : undefined;
+  const ending = endingOf(run);
+  const detail = `${ending}${code === undefined ? '' : ` (${code})`}`;
+  if (run.timedOut || run.signal !== null || run.exitCode !== 0) return `${detail}${report === null ? ', wrote no readable report' : ''}`;
+  if (report === null) return `${detail} but wrote no readable report`;
+  if (report['ok'] !== true) return `${detail} but its report does not say ok`;
+  if (!(await linearRef())) return `${detail} but recorded no linear state ref`;
+  return null;
 }
 
 /** The scenario's own edits and runs start here: setup's edits and runs are not the scenario's. */
@@ -456,7 +567,7 @@ async function seedLinear(ctx: RunContext, live: LiveWorld): Promise<void> {
     if (/(^|\/)README\.md$/.test(target)) readmes.set(target, text);
   }
   const folders = annotatedFolders(readmes);
-  const synced = new Set(live.manifest.files.filter((file) => file.synced && file.class !== 'lint-error').map((file) => file.path));
+  const synced = new Set(live.manifest.files.filter((file) => file.synced && !heldBack(file)).map((file) => file.path));
   const seededPaths = new Map<string, string>();
   const images = trackedImageUploads(ctx, live);
   for (const [target, source] of live.tree.paths) {
@@ -589,7 +700,7 @@ export const FIXTURE_PREPARATION: Record<string, (ctx: RunContext, live: LiveWor
     // The bytes the pull request must hold, hashed here from what was uploaded.
     const folder = projectFolders(ctx).find((candidate) => candidate.project === project.name)?.folder;
     if (folder === undefined) throw new EnvBlockedError('the image fixture project has no mapped folder');
-    const documentPath = `${folder === '' ? '' : `${folder}/`}${encodeTitlePath(document.title)}.md`;
+    const documentPath = `${folder === '' ? '' : `${folder}/`}${encodeTitlePath(document.title, folder)}.md`;
     const sha256 = createHash('sha256').update(TINY_PNG).digest('hex');
     ctx.observations.set('linear.assets', [{ documentPath, path: `${documentPath.slice(0, documentPath.lastIndexOf('/') + 1)}${sha256}.png`, sha256, bytes: TINY_PNG }]);
   },
@@ -715,18 +826,19 @@ async function cleanup(ctx: RunContext): Promise<{ ok: boolean; detail?: string 
     // by title: the run's prefix) are archived through a run project of their team, never trashed: trashed
     // documents count against a team zone's cap and cannot be purged.
     // Reads go through the harness's own editor client, not the app whose budget the scenarios share.
-    const zone = new Map<string, LinearDocument>();
-    await attempt('team-zone documents by id', async () => {
-      for (const document of await live.world.client.getDocuments([...created])) if (document.projectId === null) zone.set(document.id, document);
-    });
+    const zone = new Map<string, LinearDocument & { runId?: string }>();
     for (const team of live.tree.teamZones.keys()) {
       const teamId = live.teams.get(team)?.id;
       if (teamId === undefined) continue;
-      // This run's own documents, trashed ones included: archiving them takes them out of the zone's trash.
+      // This run's own documents, trashed ones included: archiving them takes them out of the zone's trash. Its
+      // top-level page (titled with the run id) and the pages below it come too, parents first.
       await attempt(`team ${team} documents`, async () => {
-        for (const document of await live.world.runTeamDocuments(teamId, { trashed: true })) if (document.runId === ctx.names.runId) zone.set(document.id, document);
+        for (const document of await live.world.runTeamDocuments(teamId, { trashed: true, roots: new Set([ctx.names.runId]) })) if (document.runId === ctx.names.runId) zone.set(document.id, document);
       });
     }
+    await attempt('team-zone documents by id', async () => {
+      for (const document of await live.world.client.getDocuments([...created])) if (document.projectId === null && !zone.has(document.id)) zone.set(document.id, document);
+    });
     await attempt('archiving team-zone documents', () => live.world.archiveRunTeamDocuments([...zone.values()], ctx.names.runId, ctx.names.helperProject('archive'), (document) => created.has(document.id) || runOfTeamTitle(document.title) === ctx.names.runId));
   }
   return problems.length === 0 ? { ok: true } : { ok: false, detail: problems.join('; ') };
@@ -769,9 +881,11 @@ export function createRunContext(
 ): { ctx: RunContext; logLines: string[]; phase(): string; abort: AbortController } {
   const names: RunNames = runNames(runId);
   const logLines: string[] = [];
+  // A logged error message can quote a credential: each line is masked with what the run knows when it is logged.
   const log = (line: string) => {
-    logLines.push(line);
-    deps.log(`${scenario.id} ${runId}: ${line}`);
+    const masked = maskSecrets(line, evidenceSecrets(ctx));
+    logLines.push(masked);
+    deps.log(`${scenario.id} ${runId}: ${masked}`);
   };
   let person: Git | undefined;
   let hooksInstalled = false;
@@ -914,7 +1028,11 @@ export async function takeTeamLocks(ctx: RunContext, stateDir: string, teams: It
   }
 }
 
-/** The scenario's result fields that do not depend on how it ended. */
+/**
+ * The scenario's result fields that do not depend on how it ended. The reason and the check and cleanup
+ * details have the run's credentials masked: a failed operation's message can quote one. The run's log
+ * masks its own lines (`createRunContext`).
+ */
 export function resultOf(
   ctx: RunContext,
   outcome: ReturnType<typeof classify>,
@@ -922,6 +1040,8 @@ export function resultOf(
 ): Omit<ScenarioResult, 'harnessAppRequests'> {
   const { scenario } = ctx;
   const remote = remoteRequests(ctx);
+  const secrets = evidenceSecrets(ctx);
+  const masked = <T extends { detail?: string }>(entry: T): T => (entry.detail === undefined ? entry : { ...entry, detail: maskSecrets(entry.detail, secrets) });
   return {
     id: scenario.id,
     level: levelOf(scenario.id),
@@ -929,6 +1049,7 @@ export function resultOf(
     mode: scenario.mode,
     runId: ctx.names.runId,
     ...outcome,
+    ...(outcome.reason === undefined ? {} : { reason: maskSecrets(outcome.reason, secrets) }),
     startedAt: new Date(extra.startedAt).toISOString(),
     durationMs: Date.now() - extra.startedAt,
     engineRequests: engineRequestCount(ctx, remote),
@@ -936,8 +1057,8 @@ export function resultOf(
     ...(ctx.observations.has('workflowRateLimits') ? { workflowRateLimits: ctx.observations.get('workflowRateLimits') as NonNullable<ScenarioResult['workflowRateLimits']> } : {}),
     harnessRequests: ctx.live === null ? 0 : [...Object.values(ctx.live.editors)].reduce((sum, client) => sum + client.stats.total, 0),
     budgetWaitMs: extra.budgetWaitMs,
-    checks: extra.checks,
-    cleanup: extra.cleanup,
+    checks: extra.checks.map(masked),
+    cleanup: masked(extra.cleanup),
     ...(ctx.observations.has('isolation.snapshot') ? { isolationSnapshot: ctx.observations.get('isolation.snapshot') } : {}),
     ...(ctx.observations.has('metrics') ? { metrics: ctx.observations.get('metrics') as Record<string, unknown> } : {}),
     ...(ctx.observations.has('corpus.teams') ? { corpusTeams: ctx.observations.get('corpus.teams') as string[] } : {}),
@@ -1002,8 +1123,7 @@ async function runScenarioCounted(scenario: Scenario, deps: RunnerDeps, runId: s
       const deadline = new SetupDeadline(timeoutMs);
       const setup = setupLive(ctx, deps, grant.app.name ?? appName, locks, deadline, grant);
       try {
-        await deadline.race(setup, () =>
-          new EnvBlockedError(`setup did not finish within ${timeoutMs / 60_000} minutes (last phase: ${phase()}${deadline.creditedMs >= 60_000 ? `; not counted: ${Math.round(deadline.creditedMs / 60_000)} minutes waiting for held team zones` : ''})`));
+        await deadline.race(setup, () => setupDeadlineError(phase(), timeoutMs, deadline.creditedMs, ctx.engine));
       } catch (late) {
         abort.abort();
         setupStuck = !(await settlesWithin(setup, SETUP_STOP_MS));

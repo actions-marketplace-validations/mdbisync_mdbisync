@@ -1,9 +1,10 @@
 // A checked branch view is derived from an observation without changing the observation ref.
 import { createHash } from 'node:crypto';
-import { type Git, type Oid, type IdMap, type IdEntry, type CommitIdentity, type StateSnapshot, type PushedKey, listTree, buildTree, readIds } from '../state/index.ts';
+import { type Git, type Oid, type IdMap, type IdEntry, type CommitIdentity, type StateSnapshot, type PushedKey, listTree, buildTree, readIds, signedObservation, INITIAL_SYNC_FROM_LINEAR_RECORD } from '../state/index.ts';
+import { RECORD_MESSAGE as INITIAL_SYNC_RECORD } from '../initial-sync/confirm.ts';
 import { candidateFiles, mapFiles, type Zone } from '../mapping/index.ts';
 import { MAPPING_TREE_BYTES, MappingBlobBudget } from '../mapping/blobs.ts';
-import { isSyncedChange, oneLine } from './head-check.ts';
+import { codePath, isSyncedChange } from './head-check.ts';
 import { type SecurityGate } from './security.ts';
 import { takePaths } from './merge.ts';
 
@@ -85,7 +86,7 @@ export async function checkedPullView(git: Git, linear: Oid, ids: IdMap, zones: 
     const findings = await gate.check(repairSet(path, repair.replacement));
     if (findings === null || findings.length > 0) { held.add(path); continue; }
     changes.set(path, repair.replacement);
-    for (const image of repair.images) notes.push(`- ${oneLine(path)}: image ${image.image} of ${image.total} (line ${image.line}).`);
+    for (const image of repair.images) notes.push(`- ${codePath(path)}: image ${image.image} of ${image.total} (line ${image.line}).`);
   }
   if (changes.size === 0 && held.size === 0) return {commit: linear, notes};
   let tree = changes.size === 0 ? await git.revParse(`${linear}^{tree}`) : await buildTree(git, linear, changes);
@@ -124,4 +125,77 @@ export async function readPlainFileProvenance(git: Git, linear: Oid, options: { 
     } catch { /* A malformed trailer grants no upload permission. */ }
   }
   return result;
+}
+
+/**
+ * A hold on a document whose plain-link provenance is unknown: an initial sync left it out because it could not
+ * tell a link written in git from one a Linear member wrote. The initial sync names the document by its Linear id
+ * (`Provenance-unknown:`; records of earlier versions only so) and by its path (`Provenance-unknown-path:`). A sync
+ * moves a hold to the path git moved the file to, and releases it (`Provenance-known-path:`, `Provenance-known:`)
+ * once it has written the document, whose links then no longer needed provenance.
+ */
+export function provenanceUnknownPathTrailer(path: string): string {
+  return `Provenance-unknown-path: ${encodeURIComponent(path)}`;
+}
+
+/** The trailers that release the hold on `path`, and on the document ids it was held by. */
+export function provenanceKnownTrailers(path: string, ids: Iterable<string> = []): string[] {
+  return [`Provenance-known-path: ${encodeURIComponent(path)}`, ...[...ids].map((id) => `Provenance-known: ${encodeURIComponent(id)}`)];
+}
+
+export interface ProvenanceHolds {
+  paths: Set<string>;
+  ids: Set<string>;
+}
+
+/**
+ * The holds the `linear` record's history leaves in place: the newest trailer for a path or an id decides, back to
+ * the latest initial sync's record, which establishes provenance anew. Read as `addRecordedPlainFiles` reads the
+ * `Plain-link:` trailers.
+ */
+export async function readProvenanceHolds(git: Git, linear: Oid, key: PushedKey): Promise<ProvenanceHolds> {
+  const firstParent = await signedObservation(git, linear, key);
+  const initialRecords = new Set([INITIAL_SYNC_RECORD, INITIAL_SYNC_FROM_LINEAR_RECORD]);
+  const log = await git.text(['log', ...(firstParent ? ['--first-parent'] : []), '-z', '--format=%B', '-E',
+    '--grep=^Provenance-(unknown|known)(-path)?: ', ...[...initialRecords].map((subject) => `--grep=^${subject}$`), linear]);
+  const holds: ProvenanceHolds = { paths: new Set(), ids: new Set() };
+  const decided: ProvenanceHolds = { paths: new Set(), ids: new Set() };
+  for (const body of log.split('\0')) {
+    for (const match of body.matchAll(/^Provenance-(unknown|known)(-path)?: (\S+)$/gm)) {
+      let value: string;
+      try {
+        value = decodeURIComponent(match[3]!);
+      } catch { continue; /* A malformed trailer names no document. */ }
+      const kind = match[2] === undefined ? 'ids' : 'paths';
+      // Only the sync's own record releases a hold: from a history it did not sign, a trailer only withholds.
+      if (match[1] === 'known' && !firstParent) continue;
+      if (decided[kind].has(value)) continue;
+      decided[kind].add(value);
+      if (match[1] === 'unknown') holds[kind].add(value);
+    }
+    if (initialRecords.has(body.split('\n', 1)[0]!)) break;
+  }
+  return holds;
+}
+
+/**
+ * Joins each entry's plain files with those the `linear` record's history names for its document. Anyone who may
+ * push can rewrite the ids ref, so an entry without plain files proves nothing: the `Plain-link:` trailers of the
+ * sync's `linear` commits are the record of every link a Linear member made, and a run reads them on every run, not
+ * only when the ids ref is lost. A `linear` the sync did not sign (one trusted for holding a tree of the tracked
+ * branch) has no first-parent record of its own: then every commit it holds is read, the sync's records the tracked
+ * branch merged included. A trailer only withholds an upload, so the join never grants one.
+ */
+export async function addRecordedPlainFiles(git: Git, ids: IdMap, linear: Oid, key: PushedKey): Promise<void> {
+  const recorded = await readPlainFileProvenance(git, linear, { firstParent: await signedObservation(git, linear, key) });
+  if (recorded.size === 0) return;
+  for (const [path, entry] of ids) {
+    const targets = recorded.get(entry.id);
+    if (targets === undefined) continue;
+    // By membership: the ids ref may hold any array, repeated targets included.
+    const plainFiles = new Set(entry.plainFiles ?? []);
+    if ([...targets].every((target) => plainFiles.has(target))) continue;
+    for (const target of targets) plainFiles.add(target);
+    ids.set(path, {...entry, plainFiles: [...plainFiles]});
+  }
 }

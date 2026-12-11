@@ -96,7 +96,10 @@ function parseForSections(body: string): Root {
  * the first block of a list item.
  */
 export function plusSectionsAsLinear(body: string, firstInItem?: (at: number) => void, plusText?: (at: number, opensSection: boolean) => void): string {
-  return pairSections(body, new Map(), firstInItem, plusText)!;
+  // Without `>>>` lines nothing is unwritable, and the edits (one per
+  // marker line, insertions at line ends) do not overlap. Should they ever,
+  // the text stays as it is rather than written twice.
+  return pairSections(body, new Map(), firstInItem, plusText) ?? body;
 }
 
 /**
@@ -157,6 +160,11 @@ function pairSections(body: string, fromOpeners: ReadonlyMap<number, OpenerLine>
     const markers = signs;
     if (markers.every((marker) => marker === null)) return;
     const opener = (index: number) => fromOpeners.get(start(blocks[index]!));
+    // Whether only closing lines the `>>>` pass wrote at the container's end follow the block.
+    const onlyEndsAfter = (index: number): boolean => {
+      for (let after = index + 1; after < blocks.length; after++) if (opener(after)?.role !== 'end') return false;
+      return true;
+    };
     const mixed = markers.some((marker, index) => marker !== null && opener(index) !== undefined);
     // Linear's pairing of wider markers with `>>>` lines is not known:
     // leave such a container to the author.
@@ -172,6 +180,8 @@ function pairSections(body: string, fromOpeners: ReadonlyMap<number, OpenerLine>
     };
     const lastContent = markers.findLastIndex((marker, index) => marker === null && blocks[index]!.type !== 'definition');
     const open: number[] = [];
+    // Where in `open` the `>>>` pass's sections are, outermost first.
+    const openerAt: number[] = [];
     const roles = new Map<number, string>();
     // Closing lines that also close the sections nested in the one they close.
     const alsoCloses = new Map<number, number>();
@@ -182,6 +192,7 @@ function pairSections(body: string, fromOpeners: ReadonlyMap<number, OpenerLine>
     let closedAfterContent = 0;
     const close = (index: number, from: number) => {
       const closed = open.splice(from);
+      while ((openerAt.at(-1) ?? -1) >= from) openerAt.pop();
       for (const other of closed) {
         // Only a +++ line of the text can be a final title-like paragraph.
         if (other > lastContent && opener(other) === undefined) closedAfterContent++;
@@ -206,7 +217,7 @@ function pairSections(body: string, fromOpeners: ReadonlyMap<number, OpenerLine>
           return;
         }
         closingRuns.add(line.run);
-        const outermost = open.findIndex((other) => opener(other) !== undefined);
+        const outermost = openerAt[0] ?? -1;
         if (outermost !== -1) close(index, outermost);
         else if (line.role === 'end') dropped.add(index);
         else {
@@ -231,15 +242,16 @@ function pairSections(body: string, fromOpeners: ReadonlyMap<number, OpenerLine>
       } else if (index < blocks.length - 1) {
         // A final +++ title with only the `>>>` pass's closing lines after
         // it has no body: Linear's form would not tell it from text.
-        if (mixed && line === undefined && blocks.slice(index + 1).every((_, after) => opener(index + 1 + after)?.role === 'end')) {
+        if (mixed && line === undefined && onlyEndsAfter(index)) {
           unwritable = true;
           return;
         }
+        if (opener(index) !== undefined) openerAt.push(open.length);
         open.push(index);
       }
     }
     // Each `>>>` section has its closing line: one still open is in another container.
-    if (open.some((index) => opener(index) !== undefined)) {
+    if (openerAt.length > 0) {
       unwritable = true;
       return;
     }
@@ -359,10 +371,11 @@ function unclosedFence(body: string, code: Code): string {
  * The body with each `>>>` section line written as Linear writes the
  * section, or undefined when `fix` cannot write it so: a title-less
  * section line opens a section inside one of the other kind (`>>>` and
- * `+++` lines pair apart), or a block at the end of the container (an open
- * code fence) would take in the closing line. The file then stays with its
- * author. With `+++` lines in the body, they are written as Linear writes
- * them too.
+ * `+++` lines pair apart), a block at the end of the container (an open
+ * code fence) would take in the closing line, or two `>>>` lines start on
+ * one line (`>>> >>> b`: one opens in the quote the other's later signs
+ * open), whose edits overlap. The file then stays with its author. With
+ * `+++` lines in the body, they are written as Linear writes them too.
  */
 export function sectionOpenersAsLinear(body: string): string | undefined {
   if (!body.includes('>>>')) return body;
@@ -374,13 +387,24 @@ export function sectionOpenersAsLinear(body: string): string | undefined {
     const splits = openers.flatMap((opener) => splitEdits(body, opener.node, opener.depth));
     if (splits.length === 0) break;
     if (round === SPLIT_ROUNDS) return undefined;
-    body = applyEdits(body, splits);
+    const split = applyEdits(body, splits);
+    // Splits only insert, so they never overlap: this is for the type.
+    if (split === undefined) return undefined;
+    body = split;
     openers = sectionOpeners(body);
   }
   const containers = new Map<Nodes, Opener[]>();
-  for (const opener of openers) containers.set(opener.parent, [...(containers.get(opener.parent) ?? []), opener]);
+  for (const opener of openers) {
+    const group = containers.get(opener.parent);
+    if (group === undefined) containers.set(opener.parent, [opener]);
+    else group.push(opener);
+  }
   const edits = [...containers.values()].flatMap((group) => containerEdits(body, group));
-  const { body: written, marks } = applyTrackedEdits(body, edits);
+  // Two `>>>` lines on one line in different containers (`>>> >>> b`) give
+  // two replacements of that line: the file stays with its author.
+  const applied = applyTrackedEdits(body, edits);
+  if (applied === undefined) return undefined;
+  const { body: written, marks } = applied;
   // Each section line must stay a line of its own, not code or HTML of the block before it.
   const lines = edits.reduce((count, edit) => count + (edit.lines ?? 0), 0);
   const plusLines = plusLineCount(body, openers);
@@ -435,11 +459,26 @@ export function sectionsFirstInItem(body: string): number[] {
   return found.sort((a, b) => a - b);
 }
 
-/** The line (1-based) of the first `>>>` section line when `fix` cannot write the sections, else undefined. */
+/**
+ * The line (1-based) of the first line that starts two `>>>` section lines,
+ * or else of the first `>>>` section line, when `fix` cannot write the
+ * sections, else undefined.
+ */
 export function unwritableSectionLine(body: string): number | undefined {
   if (!body.includes('>>>') || sectionOpenersAsLinear(body) !== undefined) return undefined;
-  const [first] = sectionOpeners(body);
-  return first === undefined ? undefined : body.slice(0, start(first.node)).split('\n').length;
+  const openers = sectionOpeners(body);
+  const seen = new Set<number>();
+  let shared: number | undefined;
+  for (const { node } of openers) {
+    const { lineStart } = prefixes(body, start(node));
+    if (seen.has(lineStart)) {
+      shared = lineStart;
+      break;
+    }
+    seen.add(lineStart);
+  }
+  const at = shared ?? (openers[0] === undefined ? undefined : start(openers[0].node));
+  return at === undefined ? undefined : body.slice(0, at).split('\n').length;
 }
 
 /** The quotes that open with `>>>`, outermost of each run of signs, in order, with the container each is in. */
@@ -533,21 +572,33 @@ function containerEdits(body: string, openers: readonly Opener[]): Edit[] {
 }
 
 /**
- * Applies edits from the end. Of two at one place, the outer container's
- * goes in first, so the inner one's text comes before it.
+ * Applies edits as if from the end. Of two at one place, the outer
+ * container's goes in first, so the inner one's text comes before it.
+ * Undefined when two edits overlap (two replacements of one line): there is
+ * no one way to write both, so the file stays with its author.
  */
-function applyEdits(body: string, edits: readonly Edit[]): string {
-  const sorted = [...edits].sort((a, b) => b.from - a.from || a.depth - b.depth);
-  for (const edit of sorted) body = body.slice(0, edit.from) + edit.text + body.slice(edit.to);
-  return body;
+function applyEdits(body: string, edits: readonly Edit[]): string | undefined {
+  // Built from the start in one pass, in the reverse of the order applying
+  // from the end takes: slicing the whole body for each edit grew with the
+  // square of the edits.
+  const sorted = [...edits].sort((a, b) => b.from - a.from || a.depth - b.depth).reverse();
+  let result = '';
+  let cursor = 0;
+  for (const edit of sorted) {
+    if (edit.from < cursor) return undefined;
+    result += body.slice(cursor, edit.from) + edit.text;
+    cursor = edit.to;
+  }
+  return result + body.slice(cursor);
 }
 
 /**
  * `applyEdits`, also giving where the edits' marks start in the result and
  * where the given points of the body moved to (a point at the end of an
- * edit, or where one inserts, moves past its text). The edits must not overlap.
+ * edit, or where one inserts, moves past its text). Undefined when two
+ * edits overlap, as for `applyEdits`.
  */
-function applyTrackedEdits(body: string, edits: readonly Edit[], points: readonly number[] = []): { body: string; marks: Map<number, OpenerLine>; points: number[] } {
+function applyTrackedEdits(body: string, edits: readonly Edit[], points: readonly number[] = []): { body: string; marks: Map<number, OpenerLine>; points: number[] } | undefined {
   // The order `applyEdits` leaves them in: of two at one place, the inner one's text first.
   const sorted = [...edits].sort((a, b) => a.from - b.from || b.depth - a.depth);
   let result = '';
@@ -555,6 +606,7 @@ function applyTrackedEdits(body: string, edits: readonly Edit[], points: readonl
   const marks = new Map<number, OpenerLine>();
   const moved: Array<{ to: number; shift: number }> = [];
   for (const [run, edit] of sorted.entries()) {
+    if (edit.from < cursor) return undefined;
     result += body.slice(cursor, edit.from);
     for (const at of edit.marks?.at ?? []) marks.set(result.length + at, { role: edit.marks!.role, run });
     result += edit.text;
@@ -579,6 +631,17 @@ function sectionLineCount(body: string, skip: (at: number) => boolean = () => fa
 
 /** The paragraph lines that start with `+++`, other than a `>>>` line's title. */
 function plusLineCount(body: string, openers: readonly Opener[]): number {
-  const titles = openers.map(({ node }) => [start(node), lineEndAt(body, start(node))] as const);
-  return sectionLineCount(body, (at) => titles.some(([from, to]) => from <= at && at <= to));
+  const titles = openers.map(({ node }) => [start(node), lineEndAt(body, start(node))] as const).sort((a, b) => a[0] - b[0]);
+  // Titles on one line end together and those on different lines do not
+  // overlap, so the last one starting at or before `at` holds it if any does.
+  return sectionLineCount(body, (at) => {
+    let low = 0;
+    let high = titles.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (titles[middle]![0] <= at) low = middle + 1;
+      else high = middle;
+    }
+    return low > 0 && at <= titles[low - 1]![1];
+  });
 }

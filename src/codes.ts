@@ -32,11 +32,13 @@ export const FAILURE_CODES = [
   'invalid-annotation',
   'no-annotations',
   'linear-teams-not-visible',
+  'linear-document-schema-unsupported',
   'annotation-target-not-found',
   'annotation-target-ambiguous',
   'annotation-target-shared',
   'initial-sync-required',
   'initial-pull-request-pending',
+  'state-from-1-0',
 ] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
 
@@ -83,7 +85,7 @@ export const STRUCTURAL_CODES = ['edit-wins-delete', 'rename-and-edit', 'git-pat
 export type StructuralCode = (typeof STRUCTURAL_CODES)[number];
 
 /** Why the sync did not write a document. */
-export const SKIP_REASONS = ['edited-in-linear', 'missing-in-linear', 'conflict', 'renamed-to-unwritable', 'suspended', 'pull-repair-pending'] as const;
+export const SKIP_REASONS = ['edited-in-linear', 'missing-in-linear', 'conflict', 'renamed-to-unwritable', 'suspended', 'pull-repair-pending', 'capture-blocked', 'parent-waiting', 'pages-remain'] as const;
 export type SkipReason = (typeof SKIP_REASONS)[number];
 
 /** Why the sync's capture did not finish. */
@@ -99,7 +101,7 @@ export const RECORD_CODES = ['stopped', 'state-moved', 'pull-request-failed', 's
 export type RecordCode = (typeof RECORD_CODES)[number];
 
 /** Why the sync pull request step did not finish. */
-export const PULL_REQUEST_CODES = ['conflict', 'merge-refused', 'merge-blocked', 'checks-missing', 'initial-pull-request-pending', 'state-moved', 'github-failed', 'head-unverified', 'merge-misplaced', 'suspended-asset-discovery', 'push-rejected'] as const;
+export const PULL_REQUEST_CODES = ['conflict', 'merge-refused', 'merge-blocked', 'checks-missing', 'initial-pull-request-pending', 'state-moved', 'github-failed', 'head-unverified', 'merge-misplaced', 'suspended-asset-discovery', 'suspended-bases-unknown', 'suspended-episode-unverified', 'push-rejected', 'description-too-long'] as const;
 export type PullRequestCode = (typeof PULL_REQUEST_CODES)[number];
 
 /** A sync run is partial because it held a removal it could not confirm. */

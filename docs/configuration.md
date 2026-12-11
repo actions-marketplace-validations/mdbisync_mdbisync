@@ -29,12 +29,12 @@ only" has no command-line form.
 | `sync-branch` | no | `mdbisync/linear` | `MDBISYNC_SYNC_BRANCH` | The branch of the sync pull request; its suspended lane is named after it ([the sync pull request](usage.md#the-sync-pull-request)). |
 | `state-ref-prefix` | no | `refs/mdbisync` | `MDBISYNC_STATE_REF_PREFIX` | Prefix of the refs that hold the sync's state. |
 | `document-cap` | no | `1000` | `MDBISYNC_DOCUMENT_CAP` | Maximum documents per Linear project or team, trash included. A run warns at 90% and stops before writing above it. |
-| `create-projects` | no | `false` | `MDBISYNC_CREATE_PROJECTS` | `true` creates a missing project under the existing team mapped by the folder. The project uses the exact `linear-project` name in the folder's `README.md` front matter. An initial sync dry run lists each project it would create. |
+| `create-projects` | no | `false` | `MDBISYNC_CREATE_PROJECTS` | `true` creates a missing project under the existing team mapped by the folder. The project uses the exact `linear-project` name in the folder's `README.md` front matter. A project of that name in Linear's trash or archive stays there; restoring it later makes the name ambiguous. An initial sync dry run lists each project it would create. |
 | `merge-grace-seconds` | no | `60` | `MDBISYNC_MERGE_GRACE_SECONDS` | Seconds, 0 to 120, a run waits for checks after it opens or moves the sync pull request; 0 leaves the merge to a later run. |
 | `check-deadline-minutes` | no | `60` | `MDBISYNC_CHECK_DEADLINE_MINUTES` | Minutes, 10 to 1440, the sync pull request's checks may stay pending before its batch is suspended. |
-| `required-checks` | no | none | `MDBISYNC_REQUIRED_CHECKS` | Checks, one per line, that every sync pull request head must pass before it merges, each with the publisher it must come from: `<name> @ actions`, `<name> @ app:<App id>` or `<name> @ status:<account id>` ([required checks](usage.md#required-checks)). From `v0.1.0-rc.13`; this form of the lines from `v0.1.0-rc.18` (`v0.1.0-rc.13` and `rc.14` take bare names, `rc.15` to `rc.17` write `<name> @ actions:<workflow file>` for a GitHub Actions job). |
+| `required-checks` | no | none | `MDBISYNC_REQUIRED_CHECKS` | Checks, one per line, that every sync pull request head must pass before it merges, each with the publisher it must come from: `<name> @ actions`, `<name> @ app:<App id>` or `<name> @ status:<account id>` ([required checks](usage.md#required-checks)). The example sync workflow sets `pre-commit @ actions`. From `v0.1.0-rc.13`; this form of the lines from `v0.1.0-rc.18` (`v0.1.0-rc.13` and `rc.14` take bare names, `rc.15` to `rc.17` write `<name> @ actions:<workflow file>` for a GitHub Actions job). |
 | `merge-without-checks` | no | `false` | `MDBISYNC_MERGE_WITHOUT_CHECKS` | `true` lets the sync merge a head with no checks at all, for a repository without CI. From `v0.1.0-rc.13`. |
-| `report-file` | no | none | `MDBISYNC_REPORT_FILE` | Path for the run's report as JSON (names and states only, and git's output for a refused push git reports partly applied), with the job summary beside it as `summary.md`; empty writes none. If a directory on the path is a symbolic link inside the checkout, the files are not written and the step fails; a link at either file's name is replaced, not written through. |
+| `report-file` | no | none | `MDBISYNC_REPORT_FILE` | Path for the run's report as JSON (names and states only, and git's output for each refused push of the sync state), with the job summary beside it as `summary.md`; empty writes none. If a directory on the path is a symbolic link inside the checkout, the files are not written and the step fails; a link at either file's name is replaced, not written through. |
 | `direction` | no | none | `MDBISYNC_DIRECTION` | Initial sync only, and required there: `git-to-linear` or `linear-to-git`. |
 | `confirm` | no | none | `MDBISYNC_CONFIRM` | Initial sync only: `true` writes; anything else is a dry run that writes nothing. |
 | `security-step` | no | none | action only | `stage` or `apply`: runs the security hooks in a step of their own, between the two ([workflows](usage.md#workflows)). Empty runs them inside this step. |
@@ -151,11 +151,11 @@ environment variables; secrets never go in arguments.
 
 | Flag | Default | Value |
 | --- | --- | --- |
-| `--release-sha` | none, required | The 40-character release SHA the workflows and the hook are pinned to: `v1.0.1` or a later release. |
+| `--release-sha` | none, required | The 40-character release SHA the workflows and the hook are pinned to: `v1.1.1` or a later release. |
 | `--release-version` | none | The release's version, written as a comment beside each pin. |
 | `--security-hooks` | off | Adds the two security hook examples (Docker needed where they run). |
 | `--no-security-hooks` | on | Adds none; give one of the two to make the choice explicit. |
-| `--lfs` | off | Adds to `.gitattributes` the Git LFS lines for embedded files: one per image and document type the sync takes from Linear (`*.png`, `*.jpg`, `*.jpeg`, `*.gif`, `*.webp`, `*.avif`, `*.pdf`, `*.mp4`, `*.webm`, `*.svg`) and `**/assets/** filter=lfs diff=lfs merge=lfs -text` for every `assets/` folder. That line covers every folder named `assets` in the repository, a website's own included; leave out `--lfs` and write your own lines if one must stay out of LFS. Lines already there are kept and not repeated. |
+| `--lfs` | off | Adds to `.gitattributes` the Git LFS lines for embedded files: one per image and document type the sync takes from Linear (`*.png`, `*.jpg`, `*.jpeg`, `*.gif`, `*.webp`, `*.avif`, `*.pdf`, `*.mp4`, `*.webm`, `*.svg`, `*.ico`) and `**/assets/** filter=lfs diff=lfs merge=lfs -text` for every `assets/` folder. That line covers every folder named `assets` in the repository, a website's own included; leave out `--lfs` and write your own lines if one must stay out of LFS. Lines already there are kept and not repeated. |
 | `--no-lfs` | on | Leaves `.gitattributes` as it is: your own attributes decide what goes to LFS. |
 | `--create-projects` | off | Sets `create-projects: true` on the action steps in both sync workflows. Pin a release that supports the input. |
 
@@ -164,7 +164,7 @@ missing, and whether to add the security hook examples and the Git LFS
 lines when their flags are missing. It changes local files only.
 
 The workflows `init` writes are made for the release their examples pin,
-`v1.0.1`, and pass action inputs that earlier releases lack. `init`
+`v1.1.1`, and pass action inputs that earlier releases lack. `init`
 refuses an earlier release, given by its SHA or its `--release-version`,
 and names it; it writes any other SHA as given, since it works offline and
 cannot check one it does not know.
@@ -174,6 +174,21 @@ match for a workflow it generated with the earlier comment
 `# Needs: repository variables MDBISYNC_APP_CLIENT_ID and MDBISYNC_LINEAR_CLIENT_ID.`
 and keeps that wording. An edited workflow still causes an
 `existing workflow differs` error.
+
+## Sharing a Linear app
+
+Linear gives every run of one OAuth app the same token while it is active,
+so when two repositories, or a repository and another process, use one app,
+a run that ends revokes the token the other run still holds. The other
+run's next request gets `AUTHENTICATION_ERROR (HTTP 401)`; the run then
+gets a fresh token and sends that request once more. Linear refuses such a
+request before running it, so a repeated write is not written twice.
+
+Sharing therefore works, at a cost: an extra token request and a repeated
+request each time another run ends, and a run fails when the fresh token is
+refused too. Leave `cleanup-tokens` off on a shared app: it replaces the
+tokens the other runs hold. A dedicated app per repository avoids all of
+this.
 
 ## Tokens left by interrupted jobs
 

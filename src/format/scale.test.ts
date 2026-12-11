@@ -11,6 +11,7 @@ import { gfm } from 'micromark-extension-gfm';
 import { fixText, relativeFileBlocksAsLinks } from './fix.ts';
 import { lintText } from './lint.ts';
 import { parse, sameMarkdown } from './markdown.ts';
+import { CONTENT_LIMIT } from './rules.ts';
 import { runScaleScript } from '../scale-test-helpers.ts';
 
 const modules = {
@@ -19,6 +20,7 @@ const modules = {
   fix: new URL('./fix.ts', import.meta.url),
   lint: new URL('./lint.ts', import.meta.url),
   markdown: new URL('./markdown.ts', import.meta.url),
+  sections: new URL('./sections.ts', import.meta.url),
 };
 
 type Timing = { parseMs: number; ms: number; length: number };
@@ -67,6 +69,22 @@ describe('image labels', () => {
   it('fix inline images whose labels hold a bracket in code, at the content limit, in a few times a parse', { timeout: 160_000 }, () => {
     const timing = timed(`fill('![\`[\`](x.png)\\n\\n')`, `fix.fixText(text)`);
     assert.ok(timing.ms < 4 * timing.parseMs + 2_000, report(timing));
+  });
+});
+
+describe('image destinations', () => {
+  // The URL parser's reading trimmed spaces and controls at the end with an
+  // unanchored pattern, so a long run of spaces inside a destination, as
+  // written or percent-encoded, cost a rescan from every space.
+  it('lint an image whose destination holds spaces to the content limit in about the time of a parse', { timeout: 160_000 }, () => {
+    const timing = timed(`'![a](<x' + fill(' ', 'y>)\\n')`, `if (lint.lintText('a.md', text).length !== 0) throw new Error('unexpected findings')`);
+    assert.ok(timing.ms < 2 * timing.parseMs + 2_000, report(timing));
+  });
+
+  it('lint an image whose destination holds encoded spaces to the content limit in about the time of a parse', { timeout: 160_000 }, () => {
+    // Before the fix this took about 100 parses, so the bound leaves less room than the others.
+    const timing = timed(`'![a](x' + fill('%20', 'y)\\n')`, `if (lint.lintText('a.md', text).length !== 0) throw new Error('unexpected findings')`);
+    assert.ok(timing.ms < 2 * timing.parseMs + 500, report(timing));
   });
 });
 
@@ -144,6 +162,27 @@ describe('space references at the inner edge of marks', () => {
 describe('file blocks', () => {
   it('join each file block onto its item line', () => {
     assert.equal(relativeFileBlocksAsLinks('-\n  [a](a.pdf)\n-\n  [b](b.pdf)\n\ntext\n'), '- [a](a.pdf)\n- [b](b.pdf)\n\ntext\n');
+    assert.equal(relativeFileBlocksAsLinks('> - \t\r\n>   [a](a.pdf)'), '> - [a](a.pdf)');
+  });
+
+  it('handles long padding before CR and CRLF within a bound', () => {
+    const result = runScaleScript<{ unchanged: boolean; joined: boolean; elapsedMs: number }>({ fix: modules.fix, markdown: modules.markdown }, `
+      const padding = '-' + ' '.repeat(100_000);
+      const link = '[a](a.pdf)';
+      const bareCr = padding + '\\r  ' + link;
+      const paragraph = markdown.parse(bareCr).children[0]?.children[0]?.children[0];
+      if (paragraph?.type !== 'paragraph' || paragraph.children[0]?.type !== 'link') {
+        throw new Error('expected a list item with an attachment link');
+      }
+      const start = performance.now();
+      const unchanged = fix.relativeFileBlocksAsLinks(bareCr) === bareCr;
+      const elapsedMs = performance.now() - start;
+      const joined = fix.relativeFileBlocksAsLinks(padding + '\\r\\n  ' + link) === '- ' + link;
+      console.log(JSON.stringify({ unchanged, joined, elapsedMs }));
+    `, 10_000);
+    assert.equal(result.unchanged, true);
+    assert.equal(result.joined, true);
+    assert.ok(result.elapsedMs < 1_000, `File block scan took ${result.elapsedMs} ms`);
   });
 });
 
@@ -164,6 +203,49 @@ describe('nested quotes', () => {
       return head + line.repeat(Math.floor((rules.CONTENT_LIMIT - 20 - head.length) / line.length));
     })()`, `fix.fixText(text)`);
     assert.ok(timing.ms < 4 * timing.parseMs + 2_000, report(timing));
+  });
+
+  // Its fence once took the longest run from every run passed as an argument.
+  it('holding a code block of backtick runs up to the content limit are fixed with a fence longer than the longest run', () => {
+    const prefix = '> '.repeat(100);
+    const tail = '`````';
+    const runs = '`a'.repeat(Math.floor((CONTENT_LIMIT - 4 * prefix.length - tail.length - 20) / 2));
+    const text = `${prefix}~~~\n${prefix}${runs}${tail}\n${prefix}~~~\n`;
+    assert.ok(text.length > CONTENT_LIMIT - 1_000);
+    assert.equal(fixText(text), `${prefix}\`\`\`\`\`\`\n${prefix}${runs}${tail}\n${prefix}\`\`\`\`\`\``);
+  });
+});
+
+describe('section lines', () => {
+  // Each `>>>` line was added to its container's group by copying the
+  // group, and the edits that write them were each applied to the whole text.
+  it('in one quote up to the content limit are linted in a bounded multiple of a parse', { timeout: 160_000 }, () => {
+    const timing = timed(`fill('>>>\\n')`, `lint.lintText('a.md', text)`);
+    assert.ok(timing.ms < 20 * timing.parseMs + 10_000, report(timing));
+  });
+
+  // Each closing `>>>` line searched all the open `+++` sections, and each
+  // `+++` line was checked against every `>>>` title.
+  it('closing among many open `+++` sections up to the content limit are written in a bounded multiple of a parse', { timeout: 160_000 }, () => {
+    const timing = timed(`(() => {
+      const head = '+++ t\\n\\n'.repeat(Math.floor(rules.CONTENT_LIMIT / 2 / '+++ t\\n\\n'.length));
+      const unit = '>>> a\\n\\n>>>\\n\\n';
+      return head + unit.repeat(Math.floor((rules.CONTENT_LIMIT - 20 - head.length) / unit.length));
+    })()`, `sections.sectionOpenersAsLinear(text)`);
+    assert.ok(timing.ms < 6 * timing.parseMs + 2_000, report(timing));
+  });
+
+  it('opening many sections up to the content limit are linted and written as Linear writes them', { timeout: 160_000 }, () => {
+    const result = runScaleScript<{ count: number; rules: string[]; written: boolean }>(modules, `
+      const count = Math.floor((rules.CONTENT_LIMIT - 20) / '>>> x\\n\\n'.length);
+      const text = '>>> x\\n\\n'.repeat(count);
+      const fixed = fix.fixText(text);
+      const written = fixed === '+++ x\\n\\n'.repeat(count) + '+++\\n\\n'.repeat(count - 1) + '+++';
+      console.log(JSON.stringify({ count, rules: lint.lintText('a.md', text).map(({ rule }) => rule), written }));
+    `, 150_000);
+    assert.ok(result.count > 35_000, 'many section lines');
+    assert.deepEqual(result.rules, []);
+    assert.ok(result.written);
   });
 });
 

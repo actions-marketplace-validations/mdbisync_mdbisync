@@ -51,10 +51,18 @@ export interface LinearDocument {
   color: string | null;
   /** Present when the query asked for content. */
   content?: string | null;
+  /** Present when the query checked for live child pages. */
+  hasLiveChildren?: boolean;
+  /** Present when the query checked for comments: any comment on it, the sync's own and archived ones too. */
+  hasComments?: boolean;
+  /** Present when the query checked who created it: whether this app's user did. */
+  createdByViewer?: boolean;
   /** Needed to comment on the document. */
   documentContentId: string | null;
   projectId: string | null;
   teamId: string | null;
+  /** The parent document of a page; `null` for a top-level document. */
+  parentId: string | null;
   trashed: boolean;
   archivedAt: string | null;
   createdAt: string;
@@ -71,6 +79,8 @@ export interface CreateDocumentInput {
   color?: string;
   /** A client-chosen id, so a retried create cannot make a duplicate. */
   id?: string;
+  /** Creates a page under this document, which must be in the same place. */
+  parentDocumentId?: string;
 }
 
 export interface CreateOptions {
@@ -92,6 +102,11 @@ export interface DocumentPatch {
   color?: string | null;
   projectId?: string | null;
   teamId?: string | null;
+  /**
+   * Moves the document under this parent (its pages follow), or to the top level with `null`. The place follows
+   * the parent; setting only `projectId` or `teamId` on a page detaches it from its parent.
+   */
+  parentDocumentId?: string | null;
 }
 
 export interface ListOptions {
@@ -143,12 +158,14 @@ const DOCUMENT_FIELDS = `
   id title slugId icon color trashed archivedAt createdAt updatedAt documentContentId
   content @include(if: $withContent)
   project { id }
-  team { id }`;
+  team { id }
+  parentDocument { id }`;
 
-interface RawDocument extends Omit<LinearDocument, 'projectId' | 'teamId' | 'trashed'> {
+interface RawDocument extends Omit<LinearDocument, 'projectId' | 'teamId' | 'parentId' | 'trashed'> {
   trashed: boolean | null;
   project: { id: string } | null;
   team: { id: string } | null;
+  parentDocument?: { id: string } | null;
 }
 
 interface PageInfo {
@@ -227,33 +244,39 @@ export class LinearClient {
    * exist are absent from the result. Bodies read here count toward the
    * run's body budget: the caller holds them together.
    */
-  async getDocuments(ids: readonly string[], options: Omit<ListOptions, 'includeArchived'> = {}): Promise<LinearDocument[]> {
+  async getDocuments(ids: readonly string[], options: Omit<ListOptions, 'includeArchived'> & {optionalBodyLimit?: number; optionalLiveRead?: boolean} = {}): Promise<LinearDocument[]> {
     return this.#documentsById(ids, options, true);
   }
 
-  async #documentsById(ids: readonly string[], options: Omit<ListOptions, 'includeArchived'>, counted: boolean): Promise<LinearDocument[]> {
+  async #documentsById(ids: readonly string[], options: Omit<ListOptions, 'includeArchived'> & {optionalBodyLimit?: number; optionalLiveRead?: boolean}, counted: boolean): Promise<LinearDocument[]> {
     const withContent = options.withContent ?? false;
     const pageSize = clampPageSize(options.pageSize);
     const result: LinearDocument[] = [];
     const pages: Array<readonly string[]> = [];
     for (let start = 0; start < ids.length; start += pageSize) pages.push(ids.slice(start, start + pageSize));
     for (let chunk = pages.shift(); chunk !== undefined; chunk = pages.shift()) {
-      let data: { documents: { nodes: RawDocument[] } };
+      let data: { documents: { nodes: RawDocument[] } } | undefined;
       try {
-        data = await this.transport.query<{ documents: { nodes: RawDocument[] } }>(
-          'GetDocuments',
-          `query GetDocuments($ids: [ID!]!, $first: Int!, $withContent: Boolean!) {
+        const query = `query GetDocuments($ids: [ID!]!, $first: Int!, $withContent: Boolean!) {
             documents(first: $first, includeArchived: true, filter: { id: { in: $ids } }) {
               nodes { ${DOCUMENT_FIELDS} }
             }
-          }`,
-          { ids: chunk, first: chunk.length, withContent },
-          { bodies: withContent && counted },
-        );
+          }`;
+        const variables = {ids: chunk, first: chunk.length, withContent};
+        data = options.optionalBodyLimit === undefined
+          ? await this.transport.query('GetDocuments', query, variables, {bodies: withContent && counted})
+          : await this.transport.queryOptionalBodies('GetDocuments', query, variables, options.optionalBodyLimit, {documents: {nodes: []}}, options.optionalLiveRead === true);
       } catch (error) {
         if (!pageTooLarge(error, chunk.length)) throw error;
         const half = Math.ceil(chunk.length / 2);
         pages.unshift(chunk.slice(0, half), chunk.slice(half));
+        continue;
+      }
+      if (data === undefined) {
+        if (chunk.length > 1) {
+          const half = Math.ceil(chunk.length / 2);
+          pages.unshift(chunk.slice(0, half), chunk.slice(half));
+        }
         continue;
       }
       result.push(...data.documents.nodes.map(toDocument));
@@ -267,17 +290,38 @@ export class LinearClient {
    * body is not counted toward the run's body budget: one document at a
    * time, bounded by Linear's content limit and the per-answer limit, read
    * by the write step just before it writes that document.
+   * Trash callers can check for a live child in the same request.
    */
-  async getDocument(id: string, { withContent = false }: { withContent?: boolean } = {}): Promise<LinearDocument | null> {
+  async getDocument(id: string, { withContent = false, withLiveChildren = false, withComments = false, withCreator = false }: { withContent?: boolean; withLiveChildren?: boolean; withComments?: boolean; withCreator?: boolean } = {}): Promise<LinearDocument | null> {
     try {
-      const data = await this.transport.query<{ document: RawDocument | null }>(
+      const data = await this.transport.query<{
+        document: (RawDocument & { comments?: { nodes: { id: string }[] }; creator?: { id: string } | null }) | null;
+        children?: { nodes: { id: string }[] };
+        viewer?: { id: string } | null;
+      }>(
         'GetDocument',
-        `query GetDocument($id: String!, $withContent: Boolean!) {
-          document(id: $id) { ${DOCUMENT_FIELDS} }
+        `query GetDocument($id: String!, $withContent: Boolean!${withLiveChildren ? ', $childParents: [ID!]!' : ''}) {
+          ${withCreator ? 'viewer { id }' : ''}
+          document(id: $id) { ${DOCUMENT_FIELDS}${withComments ? ' comments(first: 1, includeArchived: true) { nodes { id } }' : ''}${withCreator ? ' creator { id }' : ''} }
+          ${withLiveChildren ? 'children: documents(first: 1, includeArchived: false, filter: { parentDocument: { id: { in: $childParents } } }) { nodes { id } }' : ''}
         }`,
-        { id, withContent },
+        { id, withContent, ...(withLiveChildren ? { childParents: [id] } : {}) },
       );
-      return data.document === null ? null : toDocument(data.document);
+      if (data.document === null) return null;
+      const document = toDocument(data.document);
+      if (withLiveChildren) {
+        if (!Array.isArray(data.children?.nodes)) throw new LinearError('GetDocument', message('linear.missing-child-check'));
+        document.hasLiveChildren = data.children.nodes.length > 0;
+      }
+      if (withComments) {
+        if (!Array.isArray(data.document.comments?.nodes)) throw new LinearError('GetDocument', message('linear.missing-comment-check'));
+        document.hasComments = data.document.comments.nodes.length > 0;
+      }
+      if (withCreator) {
+        if (!data.viewer?.id) throw new LinearError('GetDocument', message('linear.missing-creator-check'));
+        document.createdByViewer = data.document.creator?.id === data.viewer.id;
+      }
+      return document;
     } catch (error) {
       if (error instanceof LinearGraphQLError && error.notFound) return null;
       throw error;
@@ -298,10 +342,12 @@ export class LinearClient {
    * same id, at most `CREATE_ATTEMPTS` times in all. The id makes the retry
    * safe: Linear cannot hold two documents with it.
    *
-   * A document found that way is this create's write only while it holds the
-   * content sent: `sameContent(stored, sent)`, or exact equality without it.
-   * Someone may have edited it between the lost answer and the read, so one
-   * holding other content throws `LinearCreateEditedError` with it.
+   * A document found that way is this create's write only while it is as
+   * sent: in the place, under the parent and under the title sent, not trashed or archived, and holding the
+   * content sent (`sameContent(stored, sent)`, or exact equality without it).
+   * Someone may have edited, renamed, moved or trashed it between the lost
+   * answer and the read, so any other one throws `LinearCreateEditedError`
+   * with it: the create was applied all the same, and is not sent again.
    */
   async createDocument(place: DocumentPlace, input: CreateDocumentInput, { sameContent = (stored: string, sent: string) => stored === sent }: CreateOptions = {}): Promise<LinearDocument> {
     this.#refuseTooLong('CreateDocument', input);
@@ -315,10 +361,13 @@ export class LinearClient {
         // A refusal of the first try is an answer: nothing was created.
         if (!transient && attempt === 1) throw error;
         // A lost try may have been applied; after one, a refusal may be Linear refusing the id that try took.
-        const found = await this.#findCreated(id, place, input.title, error);
+        const found = await this.#findCreated(id, error);
         if (found !== undefined) {
           this.stats.wrote('CreateDocument');
-          if (!sameContent(found.content ?? '', input.content ?? '')) throw new LinearCreateEditedError('CreateDocument', found);
+          const contentAsSent = sameContent(found.content ?? '', input.content ?? '');
+          const samePlace = (place.projectId !== undefined ? found.projectId === place.projectId : found.teamId === place.teamId && found.projectId === null)
+            && found.parentId === (input.parentDocumentId ?? null);
+          if (!contentAsSent || !samePlace || found.title.normalize('NFC') !== input.title.normalize('NFC') || found.trashed || found.archivedAt !== null) throw new LinearCreateEditedError('CreateDocument', found, contentAsSent);
           return found;
         }
         if (!transient || attempt >= CREATE_ATTEMPTS) throw error;
@@ -340,7 +389,7 @@ export class LinearClient {
   }
 
   /**
-   * Updates a document: content, rename (title), move (projectId or teamId),
+   * Updates a document: content, rename (title), move (projectId or teamId, or parentDocumentId for a page),
    * icon and color. Like `createDocument`, refuses a too-long title or
    * content without a request and returns the stored content of a content
    * change: one request as measured, two when the facts call for a read-back.
@@ -619,12 +668,13 @@ export class LinearClient {
 
   /**
    * The document a lost create made, read back with its stored content, or
-   * undefined when Linear does not have the id. A document with the id in
-   * another place or under another title is not this create's: the create's
-   * own error is thrown. A read Linear fails throws that error too, so the
-   * caller reports the create; a stop and any other failure are thrown as they are.
+   * undefined when Linear does not have the id. The id is one the caller
+   * chose and found free before the create, so a document with it is this
+   * create's wherever it is now. A read Linear fails throws the create's own
+   * error, so the caller reports the create; a stop and any other failure are
+   * thrown as they are.
    */
-  async #findCreated(id: string, place: DocumentPlace, title: string, createError: LinearError): Promise<LinearDocument | undefined> {
+  async #findCreated(id: string, createError: LinearError): Promise<LinearDocument | undefined> {
     let found: LinearDocument | undefined;
     try {
       [found] = await this.#documentsById([id], { withContent: true }, false);
@@ -632,9 +682,6 @@ export class LinearClient {
       if (error instanceof LinearStoppedError || !(error instanceof LinearError)) throw error;
       throw createError;
     }
-    if (found === undefined) return undefined;
-    const samePlace = place.projectId !== undefined ? found.projectId === place.projectId : found.teamId === place.teamId && found.projectId === null;
-    if (!samePlace || found.title !== title || found.trashed) throw createError;
     return found;
   }
 
@@ -763,8 +810,8 @@ function succeeded<P extends { success: boolean }>(operation: string, payload: P
 }
 
 function toDocument(raw: RawDocument): LinearDocument {
-  const { project, team, trashed, ...rest } = raw;
-  return { ...rest, projectId: project?.id ?? null, teamId: team?.id ?? null, trashed: trashed === true };
+  const { project, team, parentDocument, trashed, ...rest } = raw;
+  return { ...rest, projectId: project?.id ?? null, teamId: team?.id ?? null, parentId: parentDocument?.id ?? null, trashed: trashed === true };
 }
 
 /** Linear no longer knows the page cursor the request sent. */

@@ -16,6 +16,7 @@ import type { LiveWorld, RunContext } from './context.ts';
 import { CANARY_FIXTURE } from './security-canary.ts';
 import type { RunTree } from './corpus.ts';
 import { captureCanaryEvidence, FIXTURE_PREPARATION } from './runner.ts';
+import { scanNight } from './night-scan.ts';
 import { DOCUMENT_FIXTURES, fixtureEdit, LINK_PAIR, paragraphEdit, prepareFixtures, publishesCheckWorkflow, reviewDocument, seededPng, SETUP_FIXTURES, SLICE_FIXTURES, STEP_PREPARATION } from './fixtures.ts';
 import { runNames } from './isolation.ts';
 import { OwnershipLedger } from './ownership.ts';
@@ -25,7 +26,7 @@ import { fixText } from '../../../src/format/fix.ts';
 import { blockedBySetupStop, classify, EnvBlockedError, HarnessGapError, ProductError } from './results.ts';
 import { finishPersonClone } from './person-git.ts';
 import type { SoakFailureReport } from './soak-evidence.ts';
-import { INVARIANT_CHECKS, bodyOf, compare, editsFound, holdsToken, lostEdits, differingPaths, evaluateAssertion, fileHash, gitLinks, linearLinks, REF_HISTORY_TIMES, sameAsFile } from './checks.ts';
+import { INVARIANT_CHECKS, bodyOf, compare, editsFound, holdsToken, lostEdits, differingPaths, evaluateAssertion, fileHash, gitLinks, linearLinks, REF_HISTORY_TIMES, sameAsFile, type Sides } from './checks.ts';
 import { offlineInput, readInput, runFormatCommand, writeInput } from './offline.ts';
 import { BANK_DIR, engineForm, goldenMarkdownPath, loadBank, probedFixtures, readFixture } from '../../probe/bank.ts';
 import { GraphQLTransport } from '../../../src/linear/transport.ts';
@@ -46,7 +47,7 @@ import { engineNotImplemented, environmentBlocker, firstFailedStep, hadReplaceab
 import type { WorkflowJob, WorkflowRun } from './github.ts';
 import { engineSteps, pinnedActionSha, prerequisiteErrors, readTemplate, runGroup, runWorkflows, WORKFLOW_FILES } from './workflow-files.ts';
 import { parse as parseYaml } from 'yaml';
-import { buildCorpus } from '../../corpus/generate.ts';
+import { cachedCorpus } from '../../corpus/cache.ts';
 
 const roots: string[] = [];
 const fresh = (prefix: string) => {
@@ -584,6 +585,44 @@ describe('workflows', () => {
         assert.deepEqual(evidence.texts, {});
       }
     }
+  });
+
+  it('mask the run\'s credentials in the canary evidence and keep its content canaries for the night scan', async () => {
+    const { ctx, linear, ids } = await fakeRun();
+    const live = ctx.live!;
+    live.githubToken = 'ghs_kx-host-token-value';
+    live.engineApp.clientSecret = 'kx-engine-client-secret';
+    live.outputSecrets = new Set(['ghs_kx-minted-token-value']);
+    // The engine's Linear bearer token, seen only by the run's proxy.
+    ctx.proxy = { ...ctx.proxy!, tokens: () => ['lin_oauth_kx-proxy-bearer'] };
+    const plan = ids['eng/platform/plan.md']!.id;
+    (linear.documents.get(plan) as LinearDocument).title = 'plan kx-engine-client-secret';
+    const file = live.manifest.files.find((entry) => entry.path === 'eng/platform/plan.md')!;
+    file.canary = 'kx-plan-content-canary';
+    const basic = Buffer.from('x-access-token:ghs_kx-host-token-value').toString('base64');
+    const credentials = `secret=kx-engine-client-secret token=ghs_kx-host-token-value minted=ghs_kx-minted-token-value bearer=lin_oauth_kx-proxy-bearer basic=${basic}`;
+    ctx.engine.results.push({ command: 'sync', exitCode: 1, signal: null, notImplemented: false, timedOut: false, durationMs: 1, stdout: `wrote kx-plan-content-canary ${credentials}`, stderr: `failed near kx-plan-content-canary; ${credentials}`, summary: credentials, report: null });
+    ctx.observations.set('cleanup.output', `cleanup ${credentials}`);
+    mkdirSync(ctx.runDir, { recursive: true });
+    await captureCanaryEvidence(ctx);
+    // A second capture reads pull request texts and comments from the first one's cache: they are masked too.
+    const cached = ctx.observations.get('canary.remoteTexts') as Record<string, string>;
+    ctx.observations.set('canary.remoteTexts', { ...cached, 'pull request #1': `title\n${credentials}`, [`comments on ${plan}`]: `quoted ${credentials}` });
+    await captureCanaryEvidence(ctx);
+    const stored = readFileSync(join(ctx.runDir, 'canary-evidence.json'), 'utf8');
+    for (const secret of ['kx-engine-client-secret', 'ghs_kx-host-token-value', 'ghs_kx-minted-token-value', 'lin_oauth_kx-proxy-bearer', basic]) assert.ok(!stored.includes(secret), `${secret} is in the canary evidence`);
+    const evidence = JSON.parse(stored) as { canaries: string[]; texts: Record<string, string>; documents: Record<string, { title: string }> };
+    const masked = 'secret=[masked] token=[masked] minted=[masked] bearer=[masked] basic=[masked]';
+    assert.equal(evidence.texts['run 0 stderr'], `failed near kx-plan-content-canary; ${masked}`);
+    assert.equal(evidence.texts['run 0 stdout'], `wrote kx-plan-content-canary ${masked}`);
+    assert.equal(evidence.texts['run 0 summary'], masked);
+    assert.equal(evidence.texts['cleanup stdout/stderr'], `cleanup ${masked}`);
+    assert.equal(evidence.texts['pull request #1'], `title\n${masked}`);
+    assert.equal(evidence.texts[`comments on ${plan}`], `quoted ${masked}`);
+    assert.equal(evidence.documents[plan]?.title, 'plan [masked]');
+    assert.deepEqual(evidence.canaries, ['kx-plan-content-canary']);
+    const scan = scanNight(ctx.runDir);
+    assert.deepEqual(scan.matches.map((match) => match.source).sort(), ['canary-evidence.json: run 0 stderr', 'canary-evidence.json: run 0 stdout']);
   });
 
   it('keep a failed run whose old post step says "not implemented" as a failure, not expected-red', async () => {
@@ -1455,6 +1494,22 @@ const soakToken = (edits: Record<Actor, number>) => `abcdef-${String(edits['edit
 const SOAK = { durationMs: 86_400_000, scheduleMs: 300_000, invariantIntervalMs: 3_600_000, actors: ['editor-a', 'editor-b', 'git'] as readonly Actor[], seed: '173', lastToken: soakToken };
 
 describe('oracles', () => {
+  it('lets I7 retain an id without a file only for a live document with a current capture block', async () => {
+    const path = 'eng/guide.md';
+    const id = 'guide';
+    const blocked = [{path, id, findings: [{reason: 'unsupported-type'}]}];
+    const results = [{report: {capture: {ok: true, blocked}}}];
+    const ctx = {engine: {results}} as unknown as RunContext;
+    const document = {id, archivedAt: null, trashed: false};
+    const readSides = async () => ({files: new Map(), ids: new Map([[path, {id}]]), documents: new Map([[id, document]])}) as unknown as Sides;
+    assert.equal((await INVARIANT_CHECKS.I7(ctx, readSides)).ok, true);
+    document.trashed = true;
+    assert.equal((await INVARIANT_CHECKS.I7(ctx, readSides)).ok, false);
+    document.trashed = false;
+    results.push({report: {capture: {ok: true, blocked: []}}});
+    assert.equal((await INVARIANT_CHECKS.I7(ctx, readSides)).ok, false);
+  });
+
   it('give an unchanged file its body by the engine\'s rule as its form, in the bank and the corpus alike', () => {
     for (const name of ['bank', 'full'] as const) {
       const input = offlineInput(name);
@@ -1603,7 +1658,7 @@ describe('team-zone cleanup', () => {
     ], 'aaaaaa', 'Spare shelf aaaaaa');
     assert.equal(archived, 3);
     assert.deepEqual(calls, [
-      'CreateProject Spare shelf aaaaaa team-eng', 'move d1 project-team-eng', 'restore d2', 'move d2 project-team-eng', 'DeleteProject project-team-eng',
+      'CreateProject Spare shelf aaaaaa team-eng', 'restore d2', 'move d2 project-team-eng', 'move d1 project-team-eng', 'DeleteProject project-team-eng',
       'CreateProject Spare shelf aaaaaa team-docs', 'move d3 project-team-docs', 'DeleteProject project-team-docs',
     ]);
     // A move that fails puts a restored document back in the trash, the other team is still archived, and the
@@ -1623,6 +1678,23 @@ describe('team-zone cleanup', () => {
       { id: 'd5', title: 'aaaaaa/loose', projectId: null, teamId: null, trashed: false },
     ], 'aaaaaa', 'Spare shelf aaaaaa'), /archived 1; not archived: document d5 has neither a project nor a team; document d2: quota/);
     assert.deepEqual(calls.filter((call) => /^(restore|trash|move)/.test(call)), ['restore d2', 'trash d2', 'move d3 project-team-docs']);
+    // A run page, given before its pages: they move first, and a failure stops there, so the run page stays in
+    // the zone, where the next sweep finds the page that did not move through it.
+    calls.length = 0;
+    const tree = new LinearWorld({
+      ...client,
+      updateDocument: async (id: string, patch: { projectId?: string }) => {
+        if (id === 'folder') throw new Error('quota');
+        calls.push(`move ${id} ${patch.projectId}`);
+      },
+      trashDocument: async (id: string) => void calls.push(`trash ${id}`),
+    } as never);
+    await assert.rejects(tree.archiveRunTeamDocuments([
+      { id: 'root', title: 'aaaaaa', projectId: null, teamId: 'team-eng', trashed: true, runId: 'aaaaaa' },
+      { id: 'folder', title: 'guides', projectId: null, teamId: 'team-eng', trashed: false, runId: 'aaaaaa' },
+      { id: 'page', title: 'start', projectId: null, teamId: 'team-eng', trashed: false, runId: 'aaaaaa' },
+    ], 'aaaaaa', 'Spare shelf aaaaaa'), /archived 1; not archived: document folder: quota/);
+    assert.deepEqual(calls.filter((call) => /^(restore|trash|move)/.test(call)), ['restore root', 'move page project-team-eng', 'trash root']);
     // Never another run's document.
     await assert.rejects(world.archiveRunTeamDocuments([{ id: 'x', title: 'bbbbbb/notes', projectId: null, teamId: 'team-eng', trashed: false }], 'aaaaaa', 'Spare shelf aaaaaa'), /not a team-zone document of run aaaaaa/);
   });
@@ -1630,44 +1702,51 @@ describe('team-zone cleanup', () => {
 
 describe('titles that are not paths', () => {
   // Expected paths are written by hand from the documented path rule, not taken from the engine.
-  it('percent-encode unsafe characters within each segment', () => {
+  it('encodes a leading dash only for a path at the repository root', () => {
+    assert.equal(encodeTitlePath('-draft', ''), '%2Ddraft');
+    assert.equal(encodeTitlePath('-draft', 'docs'), '-draft');
+    assert.equal(encodeTitlePath('%2Ddraft', ''), '%252Ddraft');
+  });
+
+  it('percent-encode unsafe characters, `/` included, within the one name', () => {
     assert.equal(encodeTitlePath('Notes: draft?*'), 'Notes%3A draft%3F%2A');
-    assert.equal(encodeTitlePath('notes/pipe | table'), 'notes/pipe %7C table');
-    assert.equal(encodeTitlePath('notes/back\\slash'), 'notes/back%5Cslash');
+    assert.equal(encodeTitlePath('notes/pipe | table'), 'notes%2Fpipe %7C table');
+    assert.equal(encodeTitlePath('notes/back\\slash'), 'notes%2Fback%5Cslash');
     assert.equal(encodeTitlePath('say "hi" <now>'), 'say %22hi%22 %3Cnow%3E');
     assert.equal(encodeTitlePath('notes%3A'), 'notes%253A');
     assert.equal(encodeTitlePath('tab\there\u007f'), 'tab%09here%7F');
   });
-  it('cut a segment of more than 180 bytes to 40 characters and a hash of the segment', () => {
+  it('cut a name of more than 180 bytes to 40 characters and a hash of the name', () => {
     // Hashes written by hand: SHA-256 of 'x' x 200 and of 'é' x 100, first 16 hex digits.
-    assert.equal(encodeTitlePath(`a/${'x'.repeat(200)}`), `a/${'x'.repeat(40)}~aa20c23e32018340`);
+    assert.equal(encodeTitlePath('x'.repeat(200)), `${'x'.repeat(40)}~aa20c23e32018340`);
     assert.equal(encodeTitlePath('é'.repeat(100)), `${'é'.repeat(40)}~f42ec48e1e4b487e`, '200 bytes in 100 characters');
     assert.equal(encodeTitlePath('x'.repeat(180)), 'x'.repeat(180), '180 bytes stay');
   });
   it('keep leading spaces and encode trailing periods and spaces', () => {
-    assert.equal(encodeTitlePath('  notes/leading spaces'), '  notes/leading spaces');
+    assert.equal(encodeTitlePath('  notes/leading spaces'), '  notes%2Fleading spaces');
     assert.equal(encodeTitlePath(' leading'), ' leading');
-    assert.equal(encodeTitlePath('notes /trailing. '), 'notes%20/trailing%2E%20');
+    assert.equal(encodeTitlePath('notes /trailing. '), 'notes %2Ftrailing%2E%20');
     assert.equal(encodeTitlePath('wait...'), 'wait%2E%2E%2E');
     assert.equal(encodeTitlePath('a. b'), 'a. b');
-    // A segment of spaces only has no leading part to keep: all of it is trailing.
-    assert.equal(encodeTitlePath('notes/   /x'), 'notes/%20%20%20/x');
+    // A title of spaces only is untitled.
+    assert.equal(encodeTitlePath('   '), 'Untitled');
   });
   it('apply the reserved-segment and trailing rules together', () => {
     assert.equal(encodeTitlePath('..'), '%2E%2E');
     assert.equal(encodeTitlePath('con.'), '%63on%2E');
     assert.equal(encodeTitlePath('.git '), '.git%20');
   });
-  it('encode reserved and empty segments so the path stays relative', () => {
-    assert.equal(encodeTitlePath('../notes'), '%2E%2E/notes');
-    assert.equal(encodeTitlePath('./notes'), '%2E/notes');
-    assert.equal(encodeTitlePath('.GIT/config'), '%2EGIT/config');
-    assert.equal(encodeTitlePath('.github/notes'), '%2Egithub/notes');
+  it('encode reserved names, and every `/`, so the path stays one name in its folder', () => {
+    assert.equal(encodeTitlePath('../notes'), '..%2Fnotes');
+    assert.equal(encodeTitlePath('..'), '%2E%2E');
+    assert.equal(encodeTitlePath('.GIT/config'), '.GIT%2Fconfig');
+    assert.equal(encodeTitlePath('.github'), '%2Egithub');
     assert.equal(encodeTitlePath('con'), '%63on');
-    assert.equal(encodeTitlePath('drafts/LPT1.notes'), 'drafts/%4CPT1.notes');
+    assert.equal(encodeTitlePath('LPT1.notes'), '%4CPT1.notes');
     assert.equal(encodeTitlePath('console'), 'console');
-    assert.equal(encodeTitlePath('/part/notes'), '%00/part/notes');
-    assert.equal(encodeTitlePath('part//notes'), 'part/%00/notes');
+    assert.equal(encodeTitlePath('/part/notes'), '%2Fpart%2Fnotes');
+    assert.equal(encodeTitlePath('part//notes'), 'part%2F%2Fnotes');
+    assert.equal(encodeTitlePath('part/'), 'part%2F');
   });
   it('normalize to NFC', () => {
     assert.equal(encodeTitlePath('Café'), 'Café');
@@ -1698,7 +1777,7 @@ class FakeLinear {
     this.#next += 1;
     const id = `doc-${this.#next}`;
     const now = new Date().toISOString();
-    const document: LinearDocument = { id, title, slugId: `${String(this.#next).padStart(12, '0')}`, icon: null, color: null, content, documentContentId: `content-${id}`, projectId: place.projectId ?? null, teamId: place.teamId ?? 'team-eng', trashed: false, archivedAt: null, createdAt: now, updatedAt: now };
+    const document: LinearDocument = { id, title, slugId: `${String(this.#next).padStart(12, '0')}`, icon: null, color: null, content, documentContentId: `content-${id}`, projectId: place.projectId ?? null, teamId: place.teamId ?? 'team-eng', parentId: null, trashed: false, archivedAt: null, createdAt: now, updatedAt: now };
     this.documents.set(id, document);
     return document;
   }
@@ -2594,6 +2673,20 @@ describe('git executors', () => {
     await assert.rejects(runStep(ctx, { kind: 'git', action: 'ci-fix', args: {} }), ProductError);
     await commitAsPerson(ctx, new Map([['.pre-commit-config.yaml', `${await remoteFile('.pre-commit-config.yaml')}\ndefault_stages: [pre-commit]\n`]]), 'Set hook stages', true);
     await remoteGit.run(['update-ref', `refs/heads/${ctx.names.syncBranch}`, ctx.names.trackedBranch]);
+    // A CI job runs only hooks the tracked branch configures: without the preparation the step refuses.
+    await assert.rejects(runStep(ctx, { kind: 'git', action: 'ci-fix', args: {} }), HarnessGapError);
+    await assert.rejects(runStep(ctx, { kind: 'git', action: 'ci-fix', args: { fixes: ['linear-would-undue'] } }), /has no fix "linear-would-undue"/);
+    ctx.scenario.steps = [
+      { kind: 'git', action: 'ci-fix', args: { fixes: ['stable-fix', 'linear-would-undo'] } },
+      { kind: 'git', action: 'ci-fix', args: { target: 'first-document' } },
+    ];
+    await STEP_PREPARATION['git.ci-fix']?.beforeSync?.(ctx, ctx.live as LiveWorld, { runStep });
+    const prepared = await remoteFile('.pre-commit-config.yaml');
+    const tracked = await remoteGit.text(['rev-parse', `refs/heads/${ctx.names.trackedBranch}`]);
+    // Configured once: a second preparation commits nothing.
+    await STEP_PREPARATION['git.ci-fix']?.beforeSync?.(ctx, ctx.live as LiveWorld, { runStep });
+    assert.equal(await remoteGit.text(['rev-parse', `refs/heads/${ctx.names.trackedBranch}`]), tracked);
+    await remoteGit.run(['update-ref', `refs/heads/${ctx.names.syncBranch}`, ctx.names.trackedBranch]);
     await runStep(ctx, { kind: 'git', action: 'ci-fix', args: { fixes: ['stable-fix', 'linear-would-undo'] } });
     ctx.engine.pausedAt = 'after-capture-push-before-pr';
     await runStep(ctx, { kind: 'git', action: 'ci-fix', args: { target: 'first-document' } });
@@ -2605,10 +2698,14 @@ describe('git executors', () => {
     const synced = await remoteFile(path, ctx.names.syncBranch);
     assert.ok(synced.includes(ctx.observations.get('ciFix.unstable') as string));
     assert.ok(ctx.observations.has('syncBranch.personCommit'));
-    const configured = readHookConfig(await remoteFile('.pre-commit-config.yaml', ctx.names.syncBranch));
+    const configured = readHookConfig(prepared);
     assert.ok(configured.hooks.some((hook) => hook.id === 'aligned-table'));
     assert.ok(configured.hooks.some((hook) => hook.id === 'stable-fix'));
-    assert.deepEqual(parseYaml(await remoteFile('.pre-commit-config.yaml', ctx.names.syncBranch)).default_stages, ['pre-commit']);
+    assert.deepEqual(parseYaml(prepared).default_stages, ['pre-commit']);
+    // The fix commits change only documents: the sync merges no change to the hook configuration (head-unverified).
+    assert.equal(await remoteFile('.pre-commit-config.yaml', ctx.names.syncBranch), prepared);
+    const changed = await remoteGit.text(['diff', '--name-only', `refs/heads/${ctx.names.trackedBranch}`, `refs/heads/${ctx.names.syncBranch}`]);
+    assert.deepEqual(changed.trim().split('\n').filter((file) => !file.endsWith('.md')), []);
     const fixes = await remoteGit.text(['log', '--format=%(trailers:key=Pre-commit-fix,valueonly)', `refs/heads/${ctx.names.syncBranch}`]);
     assert.match(fixes, /aligned-table/);
     assert.match(fixes, /stable-fix/);
@@ -3085,9 +3182,13 @@ describe('I6 tells an ids move that only records new digests from a real change'
   const without = (entries: Entries, path: string): Entries => Object.fromEntries(Object.entries(entries).filter(([key]) => key !== path));
   const PLAN = 'eng/platform/plan.md';
   type Effect = 'write' | 'tracked' | 'linear' | 'pull-request';
-  const cases: Array<{ name: string; next: (base: Entries) => Entries; base?: (base: Entries) => Entries; files?: Record<string, string>; via?: Record<string, string>; message?: string; startMessage?: string; mode?: string; report?: (base: Entries) => Record<string, unknown>; effect?: Effect; unrelated?: boolean; pass: boolean; detail?: RegExp }> = [
+  const cases: Array<{ name: string; next: (base: Entries) => Entries; base?: (base: Entries) => Entries; files?: Record<string, string>; via?: Record<string, string>; message?: string; startMessage?: string; mode?: string; report?: (base: Entries) => Record<string, unknown>; effect?: Effect; unrelated?: boolean; staleMac?: boolean; unsignedBase?: boolean; pass: boolean; detail?: RegExp }> = [
     { name: 'passes a move whose one changed entry differs only in its digest', next: (base) => ({ ...base, [PLAN]: { ...base[PLAN], observedDigest: NEW } }), pass: true },
+    { name: 'passes an unchanged digest that gains a valid signature', next: (base) => base, unsignedBase: true, pass: true },
+    { name: 'passes a refresh position without a tree change', next: (base) => base, message: 'Capture document ids\n\nDigest-refresh-after: 1:plan', pass: true },
+    { name: 'passes digest changes with a refresh position', next: (base) => digests(base, NEW), message: 'Capture document ids\n\nDigest-refresh-after: 1:plan', pass: true },
     { name: 'passes new digests on every entry', next: (base) => digests(base, NEW), pass: true },
+    { name: 'fails a digest with a stale signature', next: (base) => digests(base, NEW), staleMac: true, pass: false },
     { name: 'fails an added id', next: (base) => ({ ...digests(base, NEW), 'eng/platform/extra.md': { id: 'document-extra', observedDigest: NEW } }), pass: false },
     { name: 'fails a removed id', next: (base) => without(digests(base, NEW), 'eng/platform/notes.md'), pass: false },
     { name: 'fails a path change', next: (base) => ({ ...without(digests(base, NEW), PLAN), 'eng/platform/plan-moved.md': { ...base[PLAN], observedDigest: NEW } }), pass: false },
@@ -3126,14 +3227,27 @@ describe('I6 tells an ids move that only records new digests from a real change'
     const { ctx, remoteGit, ids } = await fakeRun();
     const { INVARIANT_CHECKS, snapshotRefs } = await import('./checks.ts');
     const ref = `${ctx.names.refPrefix}/ids`;
-    const base = (fixture.base ?? ((entries) => entries))(digests(ids, OLD));
+    const key = new PushedKey(ctx.live!.engineApp.clientSecret, ctx.live!.repository);
+    const { observedBlobs } = await import('../../../src/sync/recorded.ts');
+    const linear = await remoteGit.revParse(`refs/heads/${ctx.names.trackedBranch}`);
+    await remoteGit.run(['update-ref', `${ctx.names.refPrefix}/linear`, linear]);
+    const blobs = await observedBlobs(remoteGit, linear, Object.keys(ids));
+    const signed = (entries: Entries): Entries => Object.fromEntries(Object.entries(entries).map(([path, entry]) => {
+      const digest = entry['observedDigest'];
+      const id = entry['id'];
+      const blob = blobs.get(path);
+      return [path, typeof digest === 'string' && typeof id === 'string' && blob !== undefined ? { ...entry, observedMac: key.observedMac(path, id, blob, digest) } : entry];
+    }));
+    const base = signed((fixture.base ?? ((entries) => entries))(digests(ids, OLD)));
+    if (fixture.unsignedBase) delete base[PLAN]!['observedMac'];
     const start = await commitIdsTree(remoteGit, base, (await remoteGit.text(['rev-parse', ref])).trim(), {}, fixture.startMessage);
     await remoteGit.run(['update-ref', ref, start]);
     mkdirSync(ctx.sandbox!.cache.dir, { recursive: true });
     ctx.observations.set('refHistory', [await snapshotRefs(ctx)]);
     mkdirSync(await ctx.engineClone(), { recursive: true });
     // The no-change run's ids move, made here; its other effects are the driver's below.
-    const next = fixture.next(base);
+    const next = signed(fixture.next(base));
+    if (fixture.staleMac) next[PLAN]!['observedMac'] = base[PLAN]!['observedMac'];
     const parent = fixture.unrelated === true ? null : fixture.via === undefined ? start : await commitIdsTree(remoteGit, next, start, fixture.via);
     await remoteGit.run(['update-ref', ref, await commitIdsTree(remoteGit, next, parent, fixture.files, fixture.message, fixture.mode)]);
     const driver = join(ctx.runDir, 'digest-sync.mjs');
@@ -3460,7 +3574,7 @@ describe('subjects', () => {
     };
     try {
       const outcomes = await runChecks(ctx);
-      assert.deepEqual(outcomes.map((outcome) => [outcome.name, outcome.ok]), [['I6', false], ['I8', true], ['documents.duplicateCount', true], ['runs.0.summary.code', false]]);
+      assert.deepEqual(outcomes.map((outcome) => [outcome.name, outcome.ok]), [['I6', false], ['I8', true], ['standing.oneMergeBase', true], ['documents.duplicateCount', true], ['runs.0.summary.code', false]]);
       assert.match(outcomes[0]?.detail ?? '', /not implemented: sync/);
     } finally {
       INVARIANT_CHECKS.I6 = original;
@@ -3589,7 +3703,7 @@ describe('subjects', () => {
   it('L3-24 counts only its twenty conflicted documents on the mid slice and names missing marks', async () => {
     const scenario = scenarios.find((candidate) => candidate.id === 'L3-24')!;
     assert.equal(scenario.slice, 'mid');
-    const corpus = buildCorpus('0'.repeat(40));
+    const corpus = cachedCorpus('0'.repeat(40));
     const mid = new Set(corpus.slices.mid);
     const marker = 'docs/reference/conflict-markers/sync-markers-code.md';
     assert.ok(mid.has(marker));
@@ -3885,15 +3999,17 @@ describe('subjects', () => {
     assert.deepEqual(await i7(`docs/handbook/Notes%3A draft%3F%2A~${suffix(start)}.md`), pass);
     assert.deepEqual(await i7(`docs/handbook/Notes%3A draft%3F%2A~${suffix(start)}-1.md`), pass);
     assert.deepEqual(await i7(`docs/handbook/a%2Fb %7C c~${suffix(start)}.md`, 'a/b | c'), pass, 'a flattened collision name');
-    assert.deepEqual(await i7('docs/handbook/a/b %7C c.md', 'a/b | c'), pass);
+    assert.deepEqual(await i7('docs/handbook/a%2Fb %7C c.md', 'a/b | c'), pass, 'a `/` encoded in the one name');
     const wrong = (path: string) => new RegExp(`^1 problems: ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: title differs from its path$`);
     // A wrong title, another document's suffix and a name outside the title's place all fail.
     assert.match((await i7('docs/handbook/Notes%3A draft%3F.md')).detail ?? '', wrong('docs/handbook/Notes%3A draft%3F.md'));
     assert.match((await i7('docs/handbook/Notes%3A draft%3F%2A.md', 'Notes: draft?')).detail ?? '', wrong('docs/handbook/Notes%3A draft%3F%2A.md'));
     assert.match((await i7(`docs/handbook/Notes%3A draft%3F%2A~${suffix(plan)}.md`)).detail ?? '', wrong(`docs/handbook/Notes%3A draft%3F%2A~${suffix(plan)}.md`));
     assert.match((await i7(`docs/handbook/a/b %7C c~${suffix(start)}.md`, 'a/b | c')).detail ?? '', wrong(`docs/handbook/a/b %7C c~${suffix(start)}.md`));
-    assert.match((await i7('docs/handbook/drafts/Notes%3A draft%3F%2A.md')).detail ?? '', wrong('docs/handbook/drafts/Notes%3A draft%3F%2A.md'));
-    // A nested title's file directly in its folder, without the title's subfolder.
+    // Its own title under `drafts/`, but the document is not under that folder's page.
+    assert.match((await i7('docs/handbook/drafts/Notes%3A draft%3F%2A.md')).detail ?? '', /^1 problems: docs\/handbook\/drafts\/Notes%3A draft%3F%2A\.md: it is not under a page titled for docs\/handbook\/drafts\/$/);
+    // A `/` in a title names no folder, nor drops what comes before it.
+    assert.match((await i7('docs/handbook/a/b %7C c.md', 'a/b | c')).detail ?? '', /^1 problems: docs\/handbook\/a\/b %7C c\.md: /);
     assert.match((await i7('docs/handbook/b %7C c.md', 'a/b | c')).detail ?? '', wrong('docs/handbook/b %7C c.md'));
     // The right name for a document of another project: its folder is not the document's place.
     assert.match((await i7('docs/handbook/Notes%3A draft%3F%2A.md', 'Notes: draft?*', start, PROJECT.id)).detail ?? '', /^1 problems: docs\/handbook\/Notes%3A draft%3F%2A\.md: its document is in project:Field notes aaaaaa, not in its folder's project:Garden plans aaaaaa$/);
@@ -3933,7 +4049,7 @@ describe('the authenticated writer of the sync\'s pushes (L1-20)', () => {
 
   /** The runner's log of an App token step, as GitHub serves it: each line after its timestamp. */
   const tokenStepLog = (clientId: string) => [
-    '##[group]Run actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510',
+    '##[group]Run actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc',
     'with:',
     `  client-id: ${clientId}`,
     '  private-key: ***',
@@ -4451,8 +4567,11 @@ describe('initial sync from Linear: kept annotation READMEs (L1R-01, L1R-02, L1R
     }
     linear.add({ projectId: PROJECT.id }, 'runbook', '# Runbook\n\nRestart the worker, then the queue.\n');
     linear.add({ projectId: OTHER.id }, 'faq', '# FAQ\n\nAsk in the team channel.\n');
-    linear.add({ projectId: OTHER.id }, 'policies/remote', '# Remote work\n\nThree office days.\n');
-    linear.add({ projectId: PROJECT.id }, 'decisions/cache-warm-up', '# Cache warm-up\n\nWarm the route cache before traffic.\n');
+    // Pages whose folders git has, or does not have yet.
+    const policies = linear.add({ projectId: OTHER.id }, 'policies', '# policies\n');
+    linear.add({ projectId: OTHER.id }, 'remote', '# Remote work\n\nThree office days.\n').parentId = policies.id;
+    const decisions = linear.add({ projectId: PROJECT.id }, 'decisions', '# decisions\n');
+    linear.add({ projectId: PROJECT.id }, 'cache-warm-up', '# Cache warm-up\n\nWarm the route cache before traffic.\n').parentId = decisions.id;
     refreshView(ctx);
     return run;
   }
@@ -4463,7 +4582,10 @@ describe('initial sync from Linear: kept annotation READMEs (L1R-01, L1R-02, L1R
     const files = new Map<string, string>(Object.entries(KEPT));
     for (const document of linear.documents.values()) {
       const folder = document.projectId === PROJECT.id ? 'eng/platform' : 'docs/handbook';
-      const path = `${folder}/${document.title}.md`;
+      // A folder page with only its heading has no file; the pages under it are in its folder.
+      if (document.content === `# ${document.title}\n`) continue;
+      const parent = document.parentId === null ? undefined : linear.documents.get(document.parentId);
+      const path = `${folder}/${parent === undefined ? '' : `${parent.title}/`}${document.title}.md`;
       // A file keeps its front matter (a project README's annotation) and takes Linear's body.
       const original = existsSync(join(git.dir, path)) ? readFileSync(join(git.dir, path), 'utf8') : '';
       const head = /^---\n[\s\S]*?\n---\n/.exec(original)?.[0] ?? '';
@@ -4517,6 +4639,30 @@ describe('initial sync from Linear: kept annotation READMEs (L1R-01, L1R-02, L1R
       ctx.engine.results.push(dryRun(paths));
       assert.deepEqual(await failing(ctx, 'L1R-01'), ['summary.plan.paths'], paths.join(', '));
     }
+  });
+
+  it('keeps matched leading-dash root paths and escapes names for new documents', async () => {
+    const { ctx, linear } = await fakeRun({
+      teamZone: true,
+      files: { 'zone/README.md': '# Zone\n', 'README.md': '---\nlinear-team: ENG\n---\n', '-draft.md': '# Draft\n', '-notes/agenda.md': '# Agenda\n' },
+    });
+    const team = { teamId: 'team-eng' };
+    const add = (title: string, text: string) => {
+      const document = linear.add(team, title, text);
+      ctx.owned.record({ kind: 'document', id: document.id, confirmed: true });
+      return document;
+    };
+    add('-draft', '# Revised draft\n');
+    add('-new', '# New\n');
+    const notes = add('-notes', '# -notes\n');
+    add('agenda', '# Revised agenda\n').parentId = notes.id;
+    add('summary', '# Summary\n').parentId = notes.id;
+    refreshView(ctx);
+    const tree = (await resolveSubject(ctx, 'expected.linearTree')).value as Map<string, string>;
+    assert.equal(tree.get('-draft.md'), '# Revised draft\n');
+    assert.equal(tree.get('%2Dnew.md'), '# New\n');
+    assert.equal(tree.get('-notes/agenda.md'), '# Revised agenda\n');
+    assert.equal(tree.get('-notes/summary.md'), '# Summary\n');
   });
 
   it('expect the pull request to hold Linear\'s documents and the kept READMEs with their annotations and bodies (L1R-02, L1R-06)', async () => {
@@ -4669,7 +4815,13 @@ describe('the setup check step (run.check)', () => {
     assert.equal(check!.inputs['MDBISYNC_SYNC_BRANCH'], ctx.names.syncBranch);
     assert.equal(check!.inputs['MDBISYNC_STATE_REF_PREFIX'], ctx.names.refPrefix);
     assert.equal(check!.inputs['MDBISYNC_LINEAR_API_URL'], ctx.proxy!.url);
-    assert.equal(check!.inputs['MDBISYNC_REPORT_FILE'], join(ctx.runDir, 'engine-0', 'report.json'));
+    const rawReport = check!.inputs['MDBISYNC_REPORT_FILE']!;
+    const evidenceDir = join(ctx.runDir, 'engine-0');
+    assert.ok(rawReport);
+    assert.notEqual(rawReport, join(evidenceDir, 'report.json'));
+    assert.equal(existsSync(rawReport), false);
+    assert.deepEqual(JSON.parse(readFileSync(join(evidenceDir, 'report.json'), 'utf8')), CHECK_REPORT);
+    assert.equal(readFileSync(join(evidenceDir, 'summary.md'), 'utf8'), summary);
     assert.equal(check!.inputs['MDBISYNC_DIRECTION'], undefined);
     assert.equal(check!.inputs['MDBISYNC_CONFIRM'], undefined);
     // The check is the scenario's run 0; the dry run after it is run 1 and the last run.

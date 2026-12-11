@@ -48,24 +48,38 @@ repository share a concurrency group in the supplied workflows
    pending suspended checks take priority
    ([the sync pull request](usage.md#the-sync-pull-request)).
 3. **Git to Linear, computed.** The run merges the tracked branch into
-   Linear's record in its own working copy, with git's three-way merge.
-   Nothing is pushed yet.
+   Linear's record in its own working copy, with git's three-way merge:
+   the branch as the run found it, or with the sync pull request this run
+   merged in step 2. Nothing is pushed yet.
 4. **Write.** For each document where the merge result differs from what
    Linear holds, the run reads the document again. If nobody changed it
    since step 1, the run writes the new text, renames or moves it, creates
    or trashes it. A document someone edited in the meantime is skipped this
-   run.
+   run, and so is a folder's page someone renamed, put under another page or
+   moved to another project or team: both are reported as `edited-in-linear`.
 5. **Record.** The run reads back what it wrote and commits Linear's answer
    to `refs/mdbisync/linear`, so the next run starts from what Linear
    really holds.
+6. **Format problems.** While a file is left out for its Markdown, the run
+   keeps the [format problems pull request](#the-format-problems-pull-request)
+   open and up to date, and closes it once no such file is left.
 
 The sync's state lives in three refs under `refs/mdbisync/` (Linear's
 record, the map of files to Linear document ids, and the cache of uploaded
-images) and in the normal branch `mdbisync/linear` and the suspended branch
-`mdbisync/suspended`, created when first needed. The suspended branch can
+images) and in the normal branch `mdbisync/linear`, the suspended branch
+`mdbisync/suspended` and the format problems branch
+`mdbisync/format-problems`, each created when first needed. The suspended branch can
 stay after release unless GitHub automatically deletes merged branches.
 A plain clone does not
 fetch the refs, and the sync writes nothing of its own into your files.
+
+The first capture after upgrading from a version that stored unsigned capture
+checkpoints rereads the synchronized documents. After a complete capture,
+incremental reads resume using the signed checkpoint. Capture uses a restored
+checkpoint only when its observation belongs to the current Linear record's
+history. After upgrading from unsigned body digests, capture rereads previously
+synchronized documents in batches. This lets the write step verify them if the
+upload cache is unavailable.
 
 ## A change made in Linear
 
@@ -75,9 +89,17 @@ fetch the refs, and the sync writes nothing of its own into your files.
    with the file's front matter kept from git; a new title moves the file
    (one rule turns titles into file names, see
    [file names for titles](usage.md#file-names-for-titles)); a move to
-   another project moves the file to that project's folder; a trashed
-   document, or one moved out of the synchronized projects, removes the
-   file; a restored one brings it back. Images and files the document
+   another project moves the file to that project's folder; a page
+   (a document under another document) is the file in its parent's
+   folder, so moving a page to another parent moves its file there; a
+   document that gets its first page becomes a folder, its text moving
+   from `x.md` to `x/README.md`; a parent whose text is only its folder
+   heading (`# x`) has no `README.md`, and one appears once more text is
+   written; a trashed document, or one moved out of the synchronized
+   projects, removes the file, and a trashed parent removes the files of
+   its pages too; a restored one brings it back. If capture is blocked, the restored
+   document stays live in Linear with a finding until you fix the problem.
+   Images and files the document
    embeds from Linear are downloaded into the `assets/` folder beside it.
    A document moved to another folder takes copies of the files it linked
    in its old folder's `assets/`.
@@ -102,8 +124,17 @@ no commit.
 2. The push starts a run. Steps 3 to 5 write the change to Linear: a new
    text updates the document in place (Linear applies only the difference,
    so its comments and history stay); a renamed or moved file renames the
-   document or moves it to another project or team, as git's rename
-   detection finds it; a new or copied file creates a document; a removed
+   document or moves it under its new folder's page, or to another project
+   or team, as git's rename detection finds it. Linear holds five levels of
+   pages and refuses a move that would take any page below them, even for a
+   moment. So before a folder's page moves deeper (in its project or team or
+   to another, or as Linear restores it from the trash with its pages), the
+   pages that would end too deep go to the top level, and after it each goes
+   where git has it; the page of a folder git no longer has goes to the
+   trash. The run records each page it takes to the top level before it
+   moves it, so if it stops before the page is back, the next run reads the
+   page where git has it, not as moved in Linear, and puts it back. A new or
+   copied file creates a document; a removed
    file moves its document to Linear's trash, from which it can be
    restored. Images the file links are uploaded once and reused.
 3. The run records what Linear returned and opens no pull request: the
@@ -120,10 +151,11 @@ squash-merges that pull request, the record is still missing from the
 tracked branch, so the next run opens the pull request again.
 
 A file Linear cannot hold as it is, such as Markdown that Linear would
-change or lose ([linear-format.md](linear-format.md)), or an image over
-Linear's upload limit, is left out: it stays in git, and the run summary
-lists it under **Left out** with the rule that stopped it, until it is
-fixed.
+corrupt ([which rules hold a file back](linear-format.md#which-rules-hold-a-file-back)),
+or an image over Linear's upload limit, is left out: it stays in git, and
+the run summary lists it under **Left out** with the rule that stopped it,
+until it is fixed. A file whose Markdown only loses formatting in Linear is
+written; the loss comes back as a change in the sync pull request.
 
 A new document linking an LFS object the remote confirms is absent
 (404/410) is also left out, so the other changes can be recorded. The
@@ -279,7 +311,38 @@ confirming its writes.
   those files, the run ends with `head-unverified` (exit code 3), and a
   person reviews and merges it or removes those changes from the branch.
   Linear's changes keep joining the pull request meanwhile.
+- **The format problems pull request**, titled **Fix Markdown format
+  problems**, from `mdbisync/format-problems`, while a file is left out for
+  its Markdown ([the format problems pull request](#the-format-problems-pull-request)).
+  The sync never merges it.
 - Nothing else: the sync never pushes to the tracked branch directly.
+
+### The format problems pull request
+
+A file with Markdown that Linear would lose or alter is left out: it stays
+in git only, and its document in Linear keeps its old text
+([files left out](troubleshooting.md#files-left-out)). The `linear-format`
+hook and the `Pre-commit` workflow catch such a file before it reaches the
+tracked branch; this pull request shows one that got there anyway, by a
+direct push, an edit on the web or a merge with a red check.
+
+- Its commit holds what `mdbisync fix` writes for the files it can rewrite.
+  Review it and merge it; the next run writes the fixed files to Linear.
+- Its description lists, by file, line and rule, each finding `fix` leaves
+  to a person, and whether it holds the file back. File names appear as
+  inline code, so URL-like names stay plain text. Fix those findings on
+  the tracked branch.
+- Every run brings it up to date with the tracked branch and closes it when
+  no file is left out for its Markdown. Its branch only moves forward. When
+  the tracked branch moves, the run builds the branch's files again from the
+  tracked branch, so a commit added to the branch lasts only until then.
+- Closed without merging, it stays closed until the tracked branch changes.
+- When the run cannot bring it up to date (its branch moved, or GitHub
+  refused or failed a request), the run is
+  [partial](troubleshooting.md#partial-sync-runs) and the next run tries
+  again.
+- The sync never merges it: nothing reaches the tracked branch, or Linear,
+  without a person seeing it.
 
 ### In Linear
 
@@ -419,6 +482,25 @@ forward commit on that ref, keeping the other paths and the suspension
 records intact. If the stored state cannot be trusted, see
 [Recovery with initial sync](troubleshooting.md#recovery-with-initial-sync).
 
+The suspended lane works from the merge bases the sync recorded, signed,
+for the branch's head, never from what commits on the branch claim. When
+the branch's head is not one the sync recorded them for (someone reset or
+replaced the branch, or `linear-client-secret` changed), the run reports
+the setup error `suspended-bases-unknown` and the documents stay
+suspended. Delete the suspended branch; the next run builds it again from
+the tracked branch and Linear
+([`suspended-bases-unknown`](troubleshooting.md#the-sync-pull-request)).
+
+The sync also signs the record of each suspended document. When a record
+is not one the sync signed for the branch's current head (a version before
+1.1.0 wrote it, someone edited the sync's state, or `linear-client-secret`
+changed), the run reports the setup error `suspended-episode-unverified`
+naming those documents. They stay suspended, with every path the record
+lists: the tracked branch does not overwrite their Linear text, and
+nothing else of the record is used.
+Delete the suspended branch; the next run builds it again and signs it
+([`suspended-episode-unverified`](troubleshooting.md#the-sync-pull-request)).
+
 Each suspended document shows a red exclamation mark (`Alert`) and one
 comment, for example:
 
@@ -443,7 +525,10 @@ content is omitted; raw CI logs are never copied. When the failure
 changes, the same comment is edited. At most 50 documents have their
 suspended mark or comment changed per run; the rest follow in later runs.
 Documents in Linear's trash or archived, or outside the configured places,
-have no mark.
+have no mark. The sync reads each document again just before it changes
+its mark or comment: one moved, trashed, restored or edited in Linear
+(its icon or color included) since the run's capture keeps what it shows,
+and a later run reads it anew.
 
 A suspended document is frozen both ways: later Linear edits go only to
 the suspended pull request, and tracked-branch edits are not written to
@@ -466,7 +551,11 @@ file, any conflict notice there included, and the document no longer
 differs in the suspended pull request. The same holds when a Linear edit
 makes a suspended document read as the tracked branch's file. Its mark
 clears when the lane merges. A document whose Linear text still differs
-stays suspended.
+stays suspended. A document someone edited by a commit on the suspended
+branch keeps that edit, even after the sync has pushed over that commit;
+the edit reaches the tracked branch when the lane merges. When the sync
+cannot prove which head it last pushed there, or the branch was rewritten,
+every document on the branch counts as edited.
 
 The suspended lane goes first: while its head's checks are pending before
 the deadline, the normal lane may collect changes but cannot merge. A
@@ -588,9 +677,10 @@ The suspended lane and its marks add these lines when applicable:
 | The suspended documents' comments in Linear wait: | A check failed on the suspended head but still runs on the tracked tip; the comments wait for that result. |
 | Suspended documents in Linear: | Counts documents marked, comments updated and marks cleared. |
 | more suspended documents get their mark or comment in a later run | Counts deferred documents, at most 50 changed per run. |
+| Suspended documents changed in Linear during this run, whose mark or comment waits for the next run: | Lists documents moved, trashed, restored or edited in Linear after the run read them; the next run reads them again. |
 | Suspended documents in Linear's trash, archived or outside the configured places, without a mark: | Lists documents that cannot receive a mark. |
 | GitHub did not give the annotations of | Comments name those checks without annotations; a later run can retry. |
-| The suspended marks did not finish | Gives the stopping code and, for a failed write, its operation, the document's path, the error's class, Linear's code and HTTP status, and Linear's message on one line; the report's `pullRequest.holdMarks.failure` also keeps Linear's request id. A message that repeats the comment the request sent is withheld. A later run goes on. |
+| The suspended marks did not finish | Gives the stopping code and, for a failed write, its operation, the document's path, the error's class, Linear's code and HTTP status, and Linear's message on one line; the report's `pullRequest.holdMarks.failure` also keeps Linear's request id. A message that repeats the comment the request sent is withheld, and a failed read of the documents keeps none. A later run goes on. |
 
 A red tracked branch has a held-pull-request line naming and linking to
 its failing checks. A line saying a check “failed on the sync pull request”
@@ -601,7 +691,7 @@ head says “it merges after the suspended pull request, whose checks still run.
 Any other line stands for one of the codes (`conflict`, `merge-refused`,
 `merge-blocked`, `merge-misplaced`, `checks-missing`,
 `initial-pull-request-pending`, `state-moved`, `github-failed`,
-`head-unverified`, `push-rejected`), explained in
+`head-unverified`, `push-rejected`, `description-too-long`), explained in
 [the sync pull request](troubleshooting.md#the-sync-pull-request). The
 section also counts the files the pull request changes, and names the
 documents where pending edits on the sync branch met later edits
@@ -622,7 +712,8 @@ the tracked branch: nothing to write." Otherwise it gives one outcome:
 Then it counts the documents written with the file's new text, renamed or
 moved, created, restored (Linear had removed them while git changed them),
 written with conflict markers, moved to Linear's trash, skipped, and the
-files left out. Tables follow, each only when it has rows:
+files left out. Tables follow, each only when it has rows. File paths appear
+as inline code, so URL-like names stay plain text.
 
 | Table | What it lists |
 | --- | --- |
@@ -632,7 +723,7 @@ files left out. Tables follow, each only when it has rows:
 | Decided by the conflict rules | Deletes and renames that met an edit or another rename ([the rules](troubleshooting.md#decided-by-the-conflict-rules)). |
 | Renamed or moved | Documents renamed or moved, from and to. |
 | Moved to trash | Documents whose files were removed in git. |
-| Left out | Files that stay in git only, with their rules ([files left out](troubleshooting.md#files-left-out)). |
+| Left out | Files that stay in git only, with their rules ([files left out](troubleshooting.md#files-left-out)). Below it, a line links the [format problems pull request](#the-format-problems-pull-request), or says the run closed it. |
 | CI fixes not written | Files left out before writing by format or mapping checks, with their CI fixing commit's hook ids and the rules that prevent writing them to Linear. |
 
 The current pre-commit workflow records modifying hook ids in `Pre-commit-fix`
@@ -658,7 +749,8 @@ step stopped on a moved ref or on a GitHub request that may pass next time
 from there. A run fails when it needs a person: the setup check failed, GitHub refuses
 a merge again (`merge-blocked`), expected checks never started on the sync
 pull request (`checks-missing`), the sync pull request changes files that
-are not synchronized documents (`head-unverified`), GitHub merged a sync
+are not synchronized documents (`head-unverified`), its description cannot
+hold the checks its head must pass (`description-too-long`), GitHub merged a sync
 pull request where the sync had not checked it (`merge-misplaced`),
 GitHub refused the push to the sync branch (`push-rejected`) or refused a
 request for the sync pull request itself (`github-failed` with an HTTP 4xx

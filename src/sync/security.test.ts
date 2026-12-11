@@ -4,9 +4,10 @@ import { createFixture } from '../state/test-helpers.ts';
 import { access, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { SCRATCH_BATCH_BYTES, type SecurityGate, SecurityScratchBudgetError, SecurityScratchTreeError, checkTitle, securityGate } from './security.ts';
+import { SCRATCH_BATCH_BYTES, type SecurityGate, SecurityScratchBudgetError, SecurityScratchListingError, SecurityScratchTreeError, checkTitle, securityGate } from './security.ts';
 import { randomBytes } from 'node:crypto';
 import type { Git } from '../state/index.ts';
+import { MAPPING_TREE_BYTES } from '../mapping/blobs.ts';
 import { answeringGate, checkStaged, stagingGate } from './staged.ts';
 
 const FILE_HOOK = `repos:
@@ -18,6 +19,28 @@ const FILE_HOOK = `repos:
         entry: blocked-text
         language: pygrep
         stages: [pre-commit, pre-push]
+`;
+
+const INDEX_CONFIG = `repos:
+  - repo: local
+    hooks:
+      - id: index-check
+        alias: security
+        name: Index check
+        entry: node index-check.mjs
+        language: system
+        stages: [pre-commit]
+`;
+const INDEX_HOOK = `import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+for (const file of process.argv.slice(2)) {
+  const listed = execFileSync('git', ['ls-files', '-z', '--', file], { encoding: 'utf8' });
+  const staged = execFileSync('git', ['cat-file', 'blob', ':0:' + file]);
+  if (listed !== file + '\\0' || !staged.equals(readFileSync(file)) || staged.includes(['private', 'canary'].join('-'))) {
+    console.log(file + ':2: rejected');
+    process.exitCode = 1;
+  }
+}
 `;
 
 async function checkFileHookSets(sets: ReadonlyMap<string, string>[], extra: Record<string, string> = {}) {
@@ -103,18 +126,21 @@ if (existsSync('docs/first.md') && !existsSync('docs/second.md')) process.exitCo
   });
   assert.deepEqual(result, { sets: 2, rejected: 1, unanswered: 0 });
   assert.deepEqual(findings, [[{ hook: 'tree-check', line: 1 }], []]);
-  assert.equal(runs.length, 4);
+  // Two sets at two stages, and one run per stage to learn which hooks run without files: merged options may set
+  // `always_run`.
+  assert.equal(runs.length, 6);
   assert.ok(runs.every((run) => !run.includes('docs/first.md') || !run.includes('docs/second.md')));
 });
 
-it('does not let another set satisfy a candidate interpreted as a Git pathspec', async () => {
+it('checks staged candidates using their literal names', async () => {
   const { result, findings, runs } = await checkFileHookSets([
     new Map([[':(literal)docs/second.md', 'Safe.\n']]),
-    new Map([['docs/second.md', 'Safe.\n']]),
-  ]);
-  assert.deepEqual(result, { sets: 2, rejected: 1, unanswered: 0 });
-  assert.deepEqual(findings, [[{ hook: 'security', line: 1 }], []]);
-  assert.equal(runs.length, 2);
+    new Map([['docs/second.md', 'Different text.\n']]),
+    new Map([['docs/*.md', 'An asterisk in the name.\n'], ['docs/?.md', 'A question mark in the name.\n']]),
+  ], { '.pre-commit-config.yaml': INDEX_CONFIG, 'index-check.mjs': INDEX_HOOK });
+  assert.deepEqual(result, { sets: 3, rejected: 0, unanswered: 0 });
+  assert.deepEqual(findings, [[], [], []]);
+  assert.ok(runs.some((run) => run.endsWith(' --files :(literal)docs/second.md')));
 });
 
 it('runs security aliases at both stages and returns no hook output or matched value', async () => {
@@ -164,21 +190,14 @@ it('allows single-stage aliases and scans ignored candidates through the index',
   try {
     await fixture.seed({
       '.gitignore': 'private/\n',
-      '.pre-commit-config.yaml': `repos:
-  - repo: local
-    hooks:
-      - id: index-check
-        alias: security
-        name: Index check
-        entry: node index-check.mjs
-        language: system
-        stages: [pre-commit]
-`,
-      'index-check.mjs': `import {execFileSync} from 'node:child_process'; for(const file of process.argv.slice(2)) {const text=execFileSync('git',['show',':'+file],{encoding:'utf8'}); if(text.includes(['private','canary'].join('-'))) {console.log(file+':2: rejected'); process.exitCode=1;}}`,
+      '.pre-commit-config.yaml': INDEX_CONFIG,
+      'index-check.mjs': INDEX_HOOK,
     });
     const git = await fixture.clone('staged');
     gate = await securityGate(git, await git.text(['rev-parse', 'origin/main']));
     assert.deepEqual(await gate.check(new Map([['docs/safe.md', 'Safe.\n']])), []);
+    assert.deepEqual(await gate.check(new Map([[':(literal)docs/second.md', 'Safe.\n']])), []);
+    assert.deepEqual(await gate.check(new Map([['docs/*.md', 'Asterisk.\n'], ['docs/?.md', 'Question mark.\n']])), []);
     assert.deepEqual(await gate.check(new Map([['private/plan.md', 'private-canary\n']])), [{hook: 'index-check', line: 2}]);
   } finally { await gate?.close?.(); await fixture.cleanup(); }
 });
@@ -531,6 +550,149 @@ it('stops a check before any read or hook, with a named code, when the tracked f
     try {
       assert.deepEqual(await gate.check(new Map([['docs/plan.md', 'Safe.\n']])), []);
     } finally { await gate.close?.(); }
+  } finally { await fixture.cleanup(); }
+});
+
+it('stops a check before any read or hook, with a named code, when the tracked tree lists more than its limit', async (t) => {
+  const fixture = await createFixture();
+  try {
+    await fixture.seed({
+      '.pre-commit-config.yaml': BUDGET_HOOK,
+      // The hook would leave a marker in the real repository's folder if it ever ran.
+      'check.mjs': `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(join(fixture.root, 'hook-ran'))}, '');`,
+      ...Object.fromEntries(Array.from({length: 64}, (_, at) => [`docs/note-${at}.md`, `Note ${at}.\n`])),
+    });
+    const git = await fixture.clone('long-listing');
+    const tracked = await git.text(['rev-parse', 'origin/main']);
+    const spy = spyCatFile(git);
+    const listings = t.mock.method(git, 'listTree');
+    // By default the gate lists the tree with the limit capture lists it with.
+    const gate = await securityGate(git, tracked);
+    try {
+      assert.deepEqual(await gate.check(new Map([['docs/plan.md', 'Safe.\n']])), []);
+    } finally { await gate.close?.(); }
+    assert.deepEqual(listings.mock.calls.map(({arguments: [, maxOutputBytes]}) => maxOutputBytes), [MAPPING_TREE_BYTES]);
+    await rm(join(fixture.root, 'hook-ran'));
+    spy.batches.length = 0;
+    spy.streamed.length = 0;
+    const over = await securityGate(git, tracked, {listingBytes: 1024});
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(over.check(new Map([['docs/plan.md', 'Safe.\n']])), (error: unknown) =>
+          error instanceof SecurityScratchListingError && error.code === 'security-scratch-listing' && /security-scratch-listing/.test(error.message));
+      }
+    } finally { await over.close?.(); }
+    assert.deepEqual(spy.batches, []);
+    assert.deepEqual(spy.streamed, []);
+    await assert.rejects(access(join(fixture.root, 'hook-ran')));
+  } finally { await fixture.cleanup(); }
+});
+
+const SKIPPING_HOOK = `repos:
+  - repo: local
+    hooks:
+      - id: python-only
+        alias: security
+        name: Python only
+        entry: print
+        language: pygrep
+        types: [python]
+`;
+
+it('refuses a candidate that every security hook skips, at every stage', async () => {
+  const fixture = await createFixture();
+  try {
+    await fixture.seed({'.pre-commit-config.yaml': SKIPPING_HOOK});
+    const git = await fixture.clone('skipping-hook');
+    const gate = await securityGate(git, await git.text(['rev-parse', 'origin/main']));
+    try {
+      assert.deepEqual(await gate.check(new Map([['docs/plan.md', 'Safe.\n']])), [{hook: 'security', line: 1}]);
+      // A hook that selects files may check only some files of a batch, so its sets are never batched.
+      assert.equal(gate.passesBatch, undefined);
+      // A candidate the hook does match runs it at both stages, and its failure is the hook's own finding.
+      assert.deepEqual(await gate.check(new Map([['tools/plan.py', 'print(1)\n']])), [{hook: 'python-only', line: 1}, {hook: 'python-only', line: 1}]);
+    } finally { await gate.close?.(); }
+  } finally { await fixture.cleanup(); }
+});
+
+/** One local security hook that passes on what it selects, with `options` added to it. */
+const passingHook = (id: string, options: string) => `repos:
+  - repo: local
+    hooks:
+      - id: ${id}
+        alias: security
+        name: ${id}
+        entry: "true"
+        language: system
+${options}`;
+
+it('refuses a document an always_run security hook reports as passed without having selected it', async () => {
+  const fixture = await createFixture();
+  try {
+    await fixture.seed({'.pre-commit-config.yaml': passingHook('python-always', '        types: [python]\n        always_run: true\n')});
+    const git = await fixture.clone('always-run-hook');
+    const gate = await securityGate(git, await git.text(['rev-parse', 'origin/main']));
+    try {
+      assert.deepEqual(await gate.check(new Map([['docs/plan.md', 'Safe.\n']])), [{hook: 'security', line: 1}]);
+      assert.deepEqual(await checkTitle(gate, 'docs/plan.md', 'Plan'), [{hook: 'security', line: 0}]);
+    } finally { await gate.close?.(); }
+    // An always_run hook that selects no files by option gets every file, and counts beside a filtered one.
+    await fixture.seed({'.pre-commit-config.yaml': passingHook('python-always', '        types: [python]\n        always_run: true\n')
+      + passingHook('every-file', '        always_run: true\n').replace(/^repos:\n  - repo: local\n    hooks:\n/, '')});
+    const both = await fixture.clone('always-run-every-file');
+    const bothGate = await securityGate(both, await both.text(['rev-parse', 'origin/main']));
+    try {
+      assert.deepEqual(await bothGate.check(new Map<string, string | Buffer>([['docs/plan.md', 'Safe.\n'], ['docs/assets/a.png', Buffer.from('89504e470d0a1a0a', 'hex')]])), []);
+    } finally { await bothGate.close?.(); }
+  } finally { await fixture.cleanup(); }
+});
+
+it('never takes a status line in hook output as a hook that selected the document', async () => {
+  const fixture = await createFixture();
+  try {
+    // A filtered always_run hook that prints the staged change, document text included, and passes.
+    await fixture.seed({'.pre-commit-config.yaml': `repos:
+  - repo: local
+    hooks:
+      - id: staged-diff
+        alias: security
+        name: Staged diff
+        entry: git diff --cached
+        language: system
+        types: [python]
+        always_run: true
+        pass_filenames: false
+        verbose: true
+`});
+    const git = await fixture.clone('verbose-hook');
+    const gate = await securityGate(git, await git.text(['rev-parse', 'origin/main']));
+    try {
+      // The first check settles what the gate knows about the hooks before the forged line reaches any output.
+      assert.deepEqual(await gate.check(new Map([['docs/plan.md', 'Safe.\n']])), [{hook: 'security', line: 1}]);
+      assert.deepEqual(await gate.check(new Map([['docs/plan.md', 'Forged....................Passed\n']])), [{hook: 'security', line: 1}]);
+    } finally { await gate.close?.(); }
+  } finally { await fixture.cleanup(); }
+});
+
+it('asks about each document of a multi-file check alone when a security hook selects files', async () => {
+  const fixture = await createFixture();
+  try {
+    const image = Buffer.from('89504e470d0a1a0a', 'hex');
+    // A hook that checks only images passes the image and never sees the document beside it.
+    await fixture.seed({'.pre-commit-config.yaml': passingHook('images', '        types: [image]\n')});
+    const images = await fixture.clone('image-hook');
+    const imageGate = await securityGate(images, await images.text(['rev-parse', 'origin/main']));
+    try {
+      assert.deepEqual(await imageGate.check(new Map<string, string | Buffer>([['docs/plan.md', 'Safe.\n'], ['docs/assets/a.png', image]])), [{hook: 'security', line: 1}]);
+    } finally { await imageGate.close?.(); }
+    // A hook that selects the document passes it, and the image beside it needs no hook of its own.
+    await fixture.seed({'.pre-commit-config.yaml': passingHook('markdown', '        files: \\.md$\n')});
+    const markdown = await fixture.clone('markdown-hook');
+    const markdownGate = await securityGate(markdown, await markdown.text(['rev-parse', 'origin/main']));
+    try {
+      assert.deepEqual(await markdownGate.check(new Map<string, string | Buffer>([['docs/plan.md', 'Safe.\n'], ['docs/assets/a.png', image]])), []);
+      assert.deepEqual(await markdownGate.check(new Map([['docs/plan.md', 'Safe.\n'], ['docs/other.md', 'Safe.\n']])), []);
+    } finally { await markdownGate.close?.(); }
   } finally { await fixture.cleanup(); }
 });
 

@@ -543,6 +543,95 @@ describe('sync: rate limits and transport faults', () => {
     assert.equal(withNewPage().length, 1, 'created once');
   });
 
+  // A rename, move or trash Linear applied between the lost answer and the read-back: the create is the file's document.
+  const changesBeforeRead: { name: string; change: (document: FakeDocument) => void; next: (id: string) => Promise<void> }[] = [
+    {
+      name: 'renames',
+      change: (document) => { document.title = 'Renamed in Linear'; },
+      next: async (id) => {
+        // The rename is taken in as a rename of the file.
+        assert.deepEqual(Object.entries(await ids()).filter(([, entry]) => entry.id === id).map(([path]) => path), ['combined/Renamed in Linear.md']);
+        assert.match(await recorded('combined/Renamed in Linear.md'), /A new page\./);
+      },
+    },
+    {
+      name: 'moves out of the synchronized places',
+      change: (document) => { document.projectId = 'project-api'; },
+      next: async (id) => {
+        assert.ok(!Object.values(await ids()).some((entry) => entry.id === id), 'the moved document is still mapped');
+        assert.equal(world.linear.documents.find((d) => d.id === id)?.projectId, 'project-api');
+      },
+    },
+    {
+      name: 'trashes',
+      change: (document) => { document.trashed = true; document.archivedAt = new Date().toISOString(); },
+      next: async (id) => {
+        assert.ok(!Object.values(await ids()).some((entry) => entry.id === id), 'the trashed document is still mapped');
+        assert.equal(world.linear.documents.find((d) => d.id === id)?.trashed, true);
+      },
+    },
+  ];
+  for (const { name, change, next: takenIn } of changesBeforeRead) {
+    it(`a lost create whose document a person ${name} before it is read back is the file's document; the next run takes the change in`, async () => {
+      const path = 'combined/new.md';
+      await commit({ [path]: `# New\n\nA new page. ${CANARY}` });
+      let createdId: string | undefined;
+      transport.arm({
+        writeError: 'reset-after',
+        writeErrorOn: 'CreateDocument',
+        beforeFaultedCreateRead: (id) => {
+          createdId = id;
+          const document = world.linear.documents.find((d) => d.id === id) as FakeDocument;
+          change(document);
+          touch(document);
+        },
+      });
+      const run = await sync();
+      assert.equal(run.result.exitCode, 0, run.result.stderr);
+      assert.ok(createdId !== undefined, 'the fault never fired');
+      assert.deepEqual(run.report.sync?.failed, []);
+      assert.deepEqual(run.report.sync?.created, [path]);
+      assert.equal(transport.exchanges.filter((exchange) => exchange.operation === 'CreateDocument').length, 1, 'a create Linear applied is read back, not sent again');
+      assert.equal(await idOf(path), createdId);
+
+      transport.clear();
+      const next = await sync();
+      assert.equal(next.result.exitCode, 0, next.result.stderr);
+      const pages = world.linear.documents.filter((d) => d.content?.includes('A new page.') === true);
+      assert.deepEqual(pages.map((d) => d.id), [createdId], 'no second document');
+      await takenIn(createdId);
+      // The file follows the document: Linear's side no longer holds it at the path the create was made for.
+      assert.equal((await fixture.remote.run(['cat-file', '-e', `refs/mdbisync/linear:${path}`], { okCodes: [0, 128] })).code, 128);
+      assert.deepEqual(next.report.sync?.restored, [], 'the person\'s change is not undone');
+    });
+  }
+
+  it('a lost create moved out of the synchronized places before it is read back gets no conflict mark or comment there', async () => {
+    const path = 'combined/new.md';
+    const conflicted = '**Sync conflict: git version**\n\nMine.\n\n**Sync conflict: Linear version**\n\nTheirs.\n\n**Sync conflict: end**\n';
+    await commit({ [path]: `# New\n\nA new page. ${CANARY}\n\n${conflicted}` });
+    let createdId: string | undefined;
+    transport.arm({
+      writeError: 'reset-after',
+      writeErrorOn: 'CreateDocument',
+      beforeFaultedCreateRead: (id) => {
+        createdId = id;
+        const document = world.linear.documents.find((d) => d.id === id) as FakeDocument;
+        document.projectId = 'project-api';
+        touch(document);
+      },
+    });
+    const commentsBefore = world.linear.comments.size;
+    const run = await sync();
+    assert.equal(run.result.exitCode, 0, run.result.stderr);
+    assert.ok(createdId !== undefined, 'the fault never fired');
+    assert.deepEqual(run.report.sync?.created, [path]);
+    const moved = world.linear.documents.find((d) => d.id === createdId) as FakeDocument;
+    assert.equal(moved.projectId, 'project-api');
+    assert.deepEqual({ icon: moved.icon ?? null, color: moved.color ?? null }, { icon: null, color: null }, 'marked outside the synchronized places');
+    assert.equal(world.linear.comments.size, commentsBefore, 'commented outside the synchronized places');
+  });
+
   it('L5-10: a document Linear rejects is named; the others are written; the run exits partial', async () => {
     await editAll(3, 'Second text.');
     transport.arm({ rejectId: await idOf(pathOf(1)) });
@@ -553,7 +642,7 @@ describe('sync: rate limits and transport faults', () => {
     assert.equal(run.report.writtenCount, 2);
     assert.deepEqual(run.report.sync?.failed.map((entry) => entry.path), [pathOf(1)]);
     assert.match(run.report.sync?.failed[0]?.error ?? '', /INPUT_ERROR/);
-    assert.ok(run.summary.includes(`| ${pathOf(1)} | UpdateDocument |`), 'the summary names the rejected document');
+    assert.ok(run.summary.includes(`| \`${pathOf(1)}\` | UpdateDocument |`), 'the summary names the rejected document');
     assert.ok((await recorded(pathOf(1))).includes('First text.'));
     assert.equal(run.report.writtenDocuments, 2);
     assert.equal(run.report.rejectedDocumentNamed, true);
@@ -599,6 +688,58 @@ describe('sync: rate limits and transport faults', () => {
     // The runner consumes mask commands; it never logs them.
     const logged = `${child.stdout.replace(/^::add-mask::.*$/gm, '')}${child.stderr}${written}`;
     for (const secret of [CANARY, CLIENT_SECRET, 'fake-token', 'gh-token']) assert.ok(!logged.includes(secret), secret);
+  });
+
+  it("Linear's own error text reaches neither the action's annotations and logs nor the CLI's stderr", async () => {
+    await editAll(1, 'Second text.');
+    // Linear's message may quote the request; this one carries a sentinel in place of such a quote.
+    const sentinel = 'quoted-request-5d9e2a71';
+    const injection = join(fixture.root, 'refusing-fetch.mjs');
+    const helpers = new URL('../setup/test-helpers.ts', import.meta.url).href;
+    await writeFile(injection, `
+      import { fakeFetch, fakeWorld } from ${JSON.stringify(helpers)};
+      const original = fakeFetch(fakeWorld());
+      globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith('/graphql') && JSON.parse(String(init?.body)).operationName === 'ListDocuments') {
+          const errors = [
+            { message: 'Argument Validation Error: ${sentinel}', extensions: { code: 'FORBIDDEN', userPresentableMessage: '${sentinel}' } },
+            { message: '${sentinel}', extensions: { code: 'not a code: ${sentinel}' } },
+          ];
+          return new Response(JSON.stringify({ errors, data: null }), { status: 200, headers: ${JSON.stringify(LIMIT_HEADERS)} });
+        }
+        return original(input, init);
+      };
+    `);
+    const engineEnv: Record<string, string> = env({});
+    const actionEnv = { ...Object.fromEntries(INPUT_NAMES.map((name) => [`INPUT_${name.toUpperCase()}`, engineEnv[environmentName(name)] ?? ''])), 'INPUT_APP-SLUG': FAKE_APP_SLUG };
+    const summary = join(fixture.root, 'action-summary.md');
+    await writeFile(summary, '');
+    await writeFile(join(fixture.root, 'action-state'), '');
+    const action = spawnSync(process.execPath, ['--import', injection, fileURLToPath(new URL('../action/main.ts', import.meta.url))], {
+      cwd,
+      env: { ...engineEnv, ...actionEnv, INPUT_OPERATION: 'sync', GITHUB_WORKSPACE: cwd, GITHUB_OUTPUT: '', GITHUB_STATE: join(fixture.root, 'action-state'), GITHUB_STEP_SUMMARY: summary },
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    assert.notEqual(action.status, 0, `${action.stdout}${action.stderr}`);
+    assert.match(action.stdout, /^::error::ListDocuments: Linear error FORBIDDEN \(HTTP 200, request [^)]+\)$/m);
+    const written = async () => `${await readFile(reportFile(), 'utf8').catch(() => '')}${await readFile(summaryFile(), 'utf8').catch(() => '')}`;
+    const actionOutput = `${action.stdout}${action.stderr}${await readFile(summary, 'utf8')}${await written()}`;
+    assert.ok(!actionOutput.includes(sentinel), `the action printed Linear's text:\n${actionOutput}`);
+
+    // The CLI's own process: its run log and its last line both go to stderr.
+    await rm(reportFile(), { force: true });
+    await rm(summaryFile(), { force: true });
+    const cli = spawnSync(process.execPath, ['--import', injection, fileURLToPath(new URL('../cli.ts', import.meta.url)), 'sync'], {
+      cwd,
+      env: engineEnv,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    assert.equal(cli.status, 1, `${cli.stdout}${cli.stderr}`);
+    assert.match(cli.stderr, /^error: ListDocuments: Linear error FORBIDDEN \(HTTP 200, request [^)]+\)$/m);
+    const cliOutput = `${cli.stdout}${cli.stderr}${await written()}`;
+    assert.ok(!cliOutput.includes(sentinel), `the CLI printed Linear's text:\n${cliOutput}`);
   });
 
   it('a 429 while capture reads Linear stops the run before any write; the next run converges', async () => {

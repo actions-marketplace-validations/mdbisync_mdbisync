@@ -9,6 +9,54 @@ import { runOfProject, runOfTeamTitle } from './isolation.ts';
 import { observingFetch, type OwnershipLedger, type WriteObserver } from './ownership.ts';
 import { retryCleanup } from './cleanup-retry.ts';
 
+/** Pages Linear nests below a top-level document, which bounds an ancestor walk. */
+const MAX_PAGE_LEVELS = 5;
+
+/**
+ * The run documents of a team zone (documents without a project), each with its run id:
+ *
+ * - a document titled `<run>/…` (folders encoded as title paths);
+ * - a top-level page titled exactly with the id of a run in `roots`: the run's folder once folders are nested
+ *   pages. A bare id is no evidence of its own (any six hex characters read as one), so only runs known from
+ *   their refs, projects or records count;
+ * - every page below one of those, found by parent: its title carries no run id.
+ *
+ * Trashed documents count only `withTrash`, and so do pages archived (not trashed) below a trashed ancestor,
+ * which Linear restores with it. Ancestors come first, so cleanup restores and moves a parent before its pages.
+ */
+export function runZoneDocuments<T extends Pick<LinearDocument, 'id' | 'title' | 'trashed' | 'archivedAt'>>(
+  documents: readonly T[],
+  parents: ReadonlyMap<string, string | null>,
+  roots: ReadonlySet<string>,
+  withTrash: boolean,
+): Array<T & { runId: string }> {
+  const byId = new Map(documents.map((document) => [document.id, document]));
+  const ancestors = (document: T): T[] => {
+    const chain: T[] = [];
+    for (let parent = parents.get(document.id) ?? null; parent !== null && chain.length < MAX_PAGE_LEVELS; parent = parents.get(parent) ?? null) {
+      const found = byId.get(parent);
+      if (found === undefined) break;
+      chain.push(found);
+    }
+    return chain;
+  };
+  const ownRun = (document: T): string | null => {
+    const byTitle = runOfTeamTitle(document.title);
+    if (byTitle !== null) return byTitle;
+    return roots.has(document.title) && (parents.get(document.id) ?? null) === null ? document.title : null;
+  };
+  const found: Array<{ document: T & { runId: string }; depth: number }> = [];
+  for (const document of documents) {
+    const chain = ancestors(document);
+    const runId = [document, ...chain].map(ownRun).find((id) => id !== null);
+    if (runId === undefined) continue;
+    if (document.trashed && !withTrash) continue;
+    if (!document.trashed && document.archivedAt !== null && !(withTrash && chain.some((ancestor) => ancestor.trashed))) continue;
+    found.push({ document: { ...document, runId }, depth: chain.length });
+  }
+  return found.sort((a, b) => a.depth - b.depth).map((entry) => entry.document);
+}
+
 /** Personal API keys go in the Authorization header as they are, without "Bearer". */
 export function apiKeyFetch(base: typeof fetch = fetch): typeof fetch {
   return (input, init) => {
@@ -125,36 +173,54 @@ export class LinearWorld {
   }
 
   /**
-   * Team-zone documents (no project) of a team whose title starts with a run
-   * id. With `trashed`, trashed ones are listed too. Cleanup asks for them for
-   * its own run only; the sweeper does not, so it never touches trash that runs
-   * left before the archive cleanup (freeing that is left to a workspace admin).
+   * Team-zone documents (no project) of a team that belong to a run
+   * (`runZoneDocuments`): titled `<run>/…`, the top-level page of a run in
+   * `roots`, and the pages below either. With `trashed`, trashed ones are listed
+   * too, and so are pages archived with a trashed ancestor, which come back
+   * when cleanup restores it. Cleanup asks for them for its own run only; the
+   * sweeper does not, so it never touches trash that runs left before the
+   * archive cleanup (freeing that is left to a workspace admin).
    */
-  async runTeamDocuments(teamId: string, options: { trashed?: boolean } = {}): Promise<Array<LinearDocument & { runId: string }>> {
-    const documents = await this.client.listDocuments({ teamId }, { includeArchived: options.trashed === true });
-    return documents.flatMap((document) => {
-      if (document.projectId !== null || (document.archivedAt !== null && !document.trashed)) return [];
-      if (document.trashed && options.trashed !== true) return [];
-      const runId = runOfTeamTitle(document.title);
-      return runId === null ? [] : [{ ...document, runId }];
-    });
+  async runTeamDocuments(teamId: string, options: { trashed?: boolean; roots?: ReadonlySet<string> } = {}): Promise<Array<LinearDocument & { runId: string }>> {
+    const withTrash = options.trashed === true;
+    const documents = (await this.client.listDocuments({ teamId }, { includeArchived: withTrash })).filter((document) => document.projectId === null);
+    return runZoneDocuments(documents, await this.parentsInTeam(teamId, withTrash), options.roots ?? new Set(), withTrash);
+  }
+
+  /** The parent of every document of a team: id → parent id, null at the top level. */
+  private async parentsInTeam(teamId: string, includeArchived: boolean): Promise<Map<string, string | null>> {
+    const parents = new Map<string, string | null>();
+    let after: string | null = null;
+    do {
+      const data: { documents: { nodes: Array<{ id: string; parentDocument: { id: string } | null }>; pageInfo: { hasNextPage: boolean; endCursor: string | null } } } = await this.client.request(
+        'TeamDocumentParents', 'query',
+        'query TeamDocumentParents($team: ID!, $after: String, $archived: Boolean) { documents(first: 250, after: $after, includeArchived: $archived, filter: { team: { id: { eq: $team } } }) { nodes { id parentDocument { id } } pageInfo { hasNextPage endCursor } } }',
+        { team: teamId, after, archived: includeArchived },
+      );
+      for (const node of data.documents.nodes) parents.set(node.id, node.parentDocument?.id ?? null);
+      after = data.documents.pageInfo.hasNextPage ? data.documents.pageInfo.endCursor : null;
+    } while (after !== null);
+    return parents;
   }
 
   /**
    * Archives a run's team-zone documents instead of trashing them: per team, it
    * moves them into a run project of that team and deletes the project, which
-   * archives them, as Linear does for project documents. A trashed one is
-   * restored first, and put back in the trash if it cannot be moved, so a
-   * failure never leaves a live document in the zone. Trashed documents count
-   * against a team zone's cap of about 1,000 documents and the API cannot
-   * purge them; archived ones do not count. Refuses any document that is not
-   * one of the run's. Every team and document is tried; the failures are
-   * thrown together at the end.
+   * archives them, as Linear does for project documents. Documents come in
+   * parents-first order (`runTeamDocuments`). Trashed ones are restored first,
+   * and put back in the trash if they are not moved, so a failure never leaves
+   * a live document in the zone. Moves go pages before their parents and stop
+   * at a team's first failure, so a parent stays while a page below it does.
+   * Trashed documents count against a team zone's cap of about 1,000
+   * documents and the API cannot purge them; archived ones do not count.
+   * Refuses any document that is not one of the run's. Every team is tried;
+   * the failures are thrown together at the end.
    */
   async archiveRunTeamDocuments(
-    documents: ReadonlyArray<Pick<LinearDocument, 'id' | 'title' | 'projectId' | 'teamId' | 'trashed'>>,
+    documents: ReadonlyArray<Pick<LinearDocument, 'id' | 'title' | 'projectId' | 'teamId' | 'trashed'> & { runId?: string }>,
     runId: string,
     projectName: string,
+    /** Whether a document is the run's; one `runTeamDocuments` found for the run always is. */
     isRuns: (document: Pick<LinearDocument, 'id' | 'title'>) => boolean = (document) => runOfTeamTitle(document.title) === runId,
     /** The run's ownership record, for a client that does not record its writes itself. */
     record?: Pick<OwnershipLedger, 'project' | 'projectDeleted'>,
@@ -163,7 +229,7 @@ export class LinearWorld {
     const problems: string[] = [];
     for (const document of documents) {
       if (document.projectId !== null) continue;
-      if (!isRuns(document)) throw new RunWorldError(`refusing to archive a document that is not a team-zone document of run ${runId}`);
+      if (document.runId !== runId && !isRuns(document)) throw new RunWorldError(`refusing to archive a document that is not a team-zone document of run ${runId}`);
       if (document.teamId === null) {
         problems.push(`document ${document.id} has neither a project nor a team`);
         continue;
@@ -181,20 +247,35 @@ export class LinearWorld {
         problems.push(`team ${teamId}: ${(error as Error).message}`);
         continue;
       }
+      // Trashed documents come back first, parents before their pages: restoring a page brings back the pages
+      // Linear archived with it. Then the moves go pages before their parents, and stop at the first failure: a
+      // parent stays in the zone while a page below it does, so the next sweep finds the page by its parent again.
+      const restored: string[] = [];
+      let failed = false;
       for (const document of teamDocuments) {
+        if (!document.trashed) continue;
         try {
-          if (document.trashed) await this.client.restoreDocument(document.id);
-          try {
-            await this.client.updateDocument(document.id, { projectId: project.id });
-          } catch (error) {
-            if (document.trashed) await this.client.trashDocument(document.id).catch(() => {});
-            throw error;
-          }
+          await this.client.restoreDocument(document.id);
+          restored.push(document.id);
+        } catch (error) {
+          problems.push(`document ${document.id}: ${(error as Error).message}`);
+          failed = true;
+          break;
+        }
+      }
+      const moved = new Set<string>();
+      for (const document of failed ? [] : [...teamDocuments].reverse()) {
+        try {
+          await this.client.updateDocument(document.id, { projectId: project.id });
+          moved.add(document.id);
           archived += 1;
         } catch (error) {
           problems.push(`document ${document.id}: ${(error as Error).message}`);
+          break;
         }
       }
+      // What was restored and not moved goes back to the trash, as it was.
+      for (const id of restored) if (!moved.has(id)) await this.client.trashDocument(id).catch(() => {});
       try {
         await this.deleteProject(project, runId);
         record?.projectDeleted(project.id);

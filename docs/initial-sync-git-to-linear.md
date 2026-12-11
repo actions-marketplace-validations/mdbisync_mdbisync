@@ -85,17 +85,38 @@ on. `cleanup-tokens` and `security-step` exist only in the action.
 ## How files and documents are matched
 
 A file's document is the live document in the file's team or project whose
-title is the file's path below the mapped folder, without `.md`: in a
-project mapped to `notes/`, `notes/guides/install.md` matches the document
-`guides/install` ([folder mapping](usage.md#folder-mapping)). Titles are
-compared after Unicode normalization (NFC). Documents in trash or archived
-are ignored.
+titles match the file's path below the mapped folder: one page title for each
+folder, then the document's own title for the file name without `.md`. In a
+project mapped to `notes/`, `notes/guides/install.md`
+matches the document `install` under the page `guides`
+([folder mapping](usage.md#folder-mapping)). A title that holds `/` is one
+step of the path: the document `a/b` matches the file `a%2Fb.md` and the
+page `a/b` the folder `a%2Fb`, never the page `b` under `a`; a document
+titled `guides/install` at the top level matches no file in `guides/`. A
+name that is the encoding of a title is compared as that title
+([file names for titles](usage.md#file-names-for-titles)). A folder's `README.md` matches
+its folder's page, and a page that matches a folder without a `README.md`
+is kept as that folder's page. So is the page a folder's `README.md` matches
+when the run leaves that `README.md` out: the page keeps its text, and the
+folder's documents go under it. Titles are compared after Unicode
+normalization (NFC). Documents in trash or archived are ignored.
+
+New documents are created under their folders' pages, and a folder's page is
+created before the first document under it. A file that comes before its
+folder's `README.md` in path order waits at the top level until that page is
+written, and moves under it at the end of the run.
 
 - When several live documents share a title, the oldest is the match and the
   others go to trash.
 - The oldest live document that names a file the run leaves out stays as
   it is: it is neither overwritten nor trashed. Newer documents with the
   same title go to trash.
+- A page that matches no file keeps the live pages under it that stay; when
+  every page under it goes to trash, it goes with them. The pages go first,
+  each on its own, and the page goes only when Linear lists no live page
+  under it once the run has written the files: a page the run leaves out or
+  one that arrived since keeps it, and it is left out
+  (`changed-during-run`).
 
 ## Step 1: dry run
 
@@ -106,11 +127,14 @@ setup check fails, code 2 when an input is missing or wrong, code 5 when
 Linear's rate limit stops it while it reads). Its job summary, headed **Initial sync from git to
 Linear: dry run**, starts with the setup check
 ([usage.md](usage.md#setup-check)), counts what a confirmed run would do,
-and lists it by path, never with document content:
+and lists it by path, never with document content. Paths, Linear names and
+document IDs appear as inline code.
 
 | Table | What it means |
 | --- | --- |
 | Create | A file without a document. It will get a new document in the team or project in the **In Linear** column. |
+| Keep from the unfinished run | A file whose document an unfinished run created, named in the **Document** column by id. The run keeps it for the file instead of creating another. Shown only when there is one. |
+| Create folder pages | A folder with documents to create or overwrite, without a `README.md` the run writes (none, or one left out), that no page matches. It will get a page holding its name as a heading, in the team or project in the **In Linear** column. Shown only when there is one. |
 | Overwrite | A file with a document. The document, named in the **Document** column by id, will get the file's text. A document that already holds it is not written. |
 | Move to trash | A document without a file. It will go to Linear's trash. The **Path** column names it by its id, `<folder>/<document id>.md`: its title comes from Linear alone, and the security hooks never read it, so the summary and the report do not show it. A newer document with the title of a file in the same place is listed at that file's path. |
 | Left out | A file the run will not take, with the rules that stop it, the lines of `linear-format` findings, and the files it collides with (up to three, then a count of the rest) or links. |
@@ -150,7 +174,11 @@ reasons:
 A plain link that came from Linear (a Linear member's image of a repository
 path, which the sync turned into a link) never uploads the file. A recovery
 reads which links those are from the state refs and the tracked branch's
-history, and keeps them in the state it records.
+history, and keeps them in the state it records. After a stop, progress can
+establish provenance only if every progress commit since the last completed
+state is marked `git-to-linear`. If that history includes `linear-to-git`
+progress or older progress without a direction, files with unknown plain-link
+provenance can be left out on resume.
 
 The confirmed run can leave out a few more: a file whose text grows past
 Linear's length limit when its links are rewritten (`content-too-long`), or
@@ -165,11 +193,13 @@ id as in **Move to trash** when no file has its title: it is neither
 written nor trashed, and the next run plans it again. A new document the
 run created is left out the same way when Linear's answer to the create was
 lost and someone edited the document before the run read it back; a resumed
-run leaves it out again. Once the initial sync has completed, run the sync
-for it, not the initial sync: the sync takes the edit in as a change made in
-Linear, while another initial sync would write the file over it. Each rule and
-what to do about it is in
-[troubleshooting.md](troubleshooting.md#files-left-out).
+run leaves it out again. When that document was only renamed, moved,
+trashed or archived, it still holds the file's text and the run counts it as
+created. Once the initial sync has completed, run the sync for either
+document, not the initial sync: the sync takes the change in as one made in
+Linear, while another initial sync would write the file over an edit, or
+create the file again next to a renamed document. Each rule and what to do
+about it is in [troubleshooting.md](troubleshooting.md#files-left-out).
 
 During later syncs, a new document linking an LFS object confirmed absent
 from the remote (404/410) can be left out while the other changes are
@@ -196,8 +226,9 @@ What it writes to Linear:
 - a file with a document gives that document its text, without front
   matter, which stays in git; the document keeps its id, comments and
   history;
-- a file without a document gets a new one in its team or project, titled
-  with its path;
+- a file without a document gets a new one in its team or project, under
+  its folder's page; a folder without a `README.md` and without a page gets
+  one;
 - images and other files a document links are uploaded once, cached by the
   SHA-256 hash of their content, and the document links Linear's copy;
 - a relative link to another synchronized document becomes a link to that
@@ -224,7 +255,7 @@ The summary is headed **Initial sync from git to Linear**. Its first line
 says how the run ended: Linear equals the tracked branch and the state is
 recorded; or the run stopped and needs another run; or a state ref moved
 under it; or a container is over its cap and nothing was written. Then it
-counts the documents it created, overwrote, left as they were, skipped (a
+counts the documents (and folder pages) it created, overwrote, left as they were, skipped (a
 resumed run only), moved to trash and left out. Its tables:
 
 | Table | What it means |
@@ -241,10 +272,18 @@ after 120 s`) and how many items it did not write yet.
 
 With `report-file` set, the run writes its report as JSON (names, paths and
 states, never content) and the job summary beside it as `summary.md`. Its
-`summary.plan` lists the paths to create, overwrite and move to trash,
+`summary.plan` lists the paths to create, overwrite and move to trash
+(`folderPages` the folders that get a page; `adopt`, when a run resumes, the
+files whose document the unfinished run created and this run keeps instead
+of creating one; `keepForLeftOut` the files left out now whose document it
+keeps for them; `trashForLeftOut` the colliding files left out now whose
+document it moves to Linear's trash if that still holds only the unfinished
+run's write),
 `summary.leftOutFiles` the left-out files with their rules (for a title
 collision, `collidesWith` names up to three of the other files and
-`collidesWithMore` counts the rest), and `initialSync` the confirmed run's outcome. A workflow can upload both as an
+`collidesWithMore` counts the rest), and `initialSync` the confirmed run's
+outcome (`createdPages` the folders it gave a page; `trashedForLeftOut` the
+files whose document it moved to the trash). A workflow can upload both as an
 artifact.
 
 ## A run that stops
@@ -254,7 +293,8 @@ before the limit runs out (`stopped`), and the job's time limit of 55 minutes, s
 by the GitHub App token's one-hour lifetime, ends one. When Linear fails or
 rejects a write, the run writes the rest but trashes nothing
 (`write-failed`). A state ref that another run moves under it ends it too
-(`state-moved`). Such a run exits with code 5 (a run the time limit ends
+(`state-moved`). When GitHub refuses a push although no other run moved a
+ref, the run first tries it once more a few seconds later. Such a run exits with code 5 (a run the time limit ends
 just stops) and does not record `linear`. The documents it wrote are in
 `ids` up to its last push; after `state-moved` or a cancelled job, the
 next run finds the rest by their titles.
@@ -263,6 +303,25 @@ Run it again with the same inputs, after the reset time in the summary when
 it was rate limited. It plans again, skips the documents an earlier run
 wrote, finds a document created just before a crash by its title instead
 of creating it twice, and records `linear` once everything is written.
+A document an earlier run created for a file stays that file's while it
+waits at the top level for its folder's page, even when another file there
+has its title. When git renamed that file since (a move git detects as a
+rename, also with small edits) within the same team or project, the document
+goes with the renamed file and takes its title; when the file was deleted,
+or changed so much that git sees a new file, the document stays where it is
+and no other file takes it. The run knows such a document by the title and
+the team or project it was created with, also after its folder's annotation
+changed or the run stopped again before moving it.
+A folder page an earlier run created that is no longer live in the team or
+project (trashed, archived or moved away) is replaced: by a live page that
+matches the folder, or else by a new page.
+A document an earlier run created or wrote and someone renamed, moved to
+another team or project, trashed or archived since stays the file's
+document, unless its new title is another file's: it is neither trashed nor
+created again, and the sync takes the change in once the initial sync has
+completed. When that document no longer holds the
+file's text (edited, or the file changed), it is left out
+(`changed-during-run`) and the sync takes it in as Linear holds it.
 It trusts what an earlier run recorded about a written document only when
 the sync signed that record with its Linear client secret; otherwise,
 for example after the secret changed or someone edited the state, it skips

@@ -8,6 +8,8 @@
 // steps are left to the UI session's checklist. Every text a step writes is
 // neutral work text with a run token, so I2 can find it on both sides.
 
+import { formatProblemsBranch, type StateConfig } from '../../../src/state/config.ts';
+import { HOOK_FIX_IDENTITY, HOOK_FIX_SUBJECT } from '../../../src/sync/fix-hooks.ts';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -15,7 +17,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { delayDistribution, observedTokens } from './soak-report.ts';
 import { pathVersions, missingEdits, presenceOf, tokenVerdicts, writeSoakFailure, SoakLedger, type SoakFailureReport, type SoakPresence } from './soak-evidence.ts';
 import { cleanupKilledTokens } from './token-cleanup.ts';
-import { recordRunView, tokenActive, watchesRunViews } from './subjects.ts';
+import { createdFolderIn, CREATED_FOLDER_BEFORE_MOVE, recordRunView, takeView, tokenActive, watchesRunViews } from './subjects.ts';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,9 +36,9 @@ import { faultChecks, rerunSuspendedCheck, ageCheck, sleepsByDesign, waitForChec
 import { type CheckState, mergeInProgress } from '../../../src/pull-request/merge.ts';
 import { CHECK_NAME, CHECK_WORKFLOW_PATH, readCheckState } from '../../corpus/check-workflow.ts';
 import { calloutDecoration, editParagraph, markerKindAt, noteSentence, removeMarker, resolveKeeping } from './conflicts.ts';
-import { nextToken, type RunContext } from './context.ts';
+import { evidenceSecrets, nextToken, type RunContext } from './context.ts';
 import { REPO_ROOT, engineEntry, engineEnv, runEngine, startEngine, type EngineCall, type EngineResult } from './engine.ts';
-import { fixtureEdit, paragraphEdit, seededPng, sha256 } from './fixtures.ts';
+import { ciFixes, ciFixHook, fixtureEdit, paragraphEdit, seededPng, sha256 } from './fixtures.ts';
 import { TYPING_METRICS } from './ui-checklist.ts';
 import { commentsWithState, destinationKind, findTypedImage, imageGateRecord, imagePlace, imagesIn, placeLabel, typedImage, withoutImage, writtenImagePath, type ImageRepairSource, type TypedImageRecord } from './image-gate.ts';
 import { hugeDocument, hugeDocumentRecord, hugeDocumentShortfall } from './huge-document.ts';
@@ -60,6 +62,8 @@ import { field, mutationsBetween, quietFailures, snapshotWorld, untouchedFailure
 import {
   commitAsPerson, createHelperProject, documentId, documentPaths, editorEdit, editorOf, folderTeam, live, MOVE_SOURCE_FOLDER, projectFolders, pull, readRunIds, readWorking, resolveDestination, setTarget, sibling, targetPath,
 } from './step-helpers.ts';
+import { ENGINE_ENV, UPGRADE_VIEW, pageOf, rememberPage, upgradeEngine } from './nesting.ts';
+import { isGeneratedHeading } from '../../../src/mapping/nesting.ts';
 import type { SandboxRest, WorkflowJob, WorkflowRun } from './github.ts';
 import { blockerEvidence, environmentBlocker, firstFailedStep, hadReplaceableRun, jobsEvidence, jobSpans, maxOverlap, runLogs, runResult, retainWorkflowOutput, safeWorkflowValue, stopScheduledRun, waitForRegistration, waitForRequestTaken, waitForRun, waitForScheduledRun, workflowEvidence } from './workflows.ts';
 import { outputCount, outputFile, outputText } from '../../../src/run/output.ts';
@@ -154,11 +158,12 @@ async function engineCall(ctx: RunContext, command: CommandName, args: Record<st
     ...(typeof args.checkDeadlineMinutes === 'number' ? { checkDeadlineMinutes: args.checkDeadlineMinutes } : {}),
     cwd: await ctx.engineClone(),
     repository: world.repository,
-    extraEnv: { ...ctx.engine.env },
+    extraEnv: { ...ctx.engine.env, ...(ctx.engine.release === undefined ? {} : { [ENGINE_ENV]: ctx.engine.release }) },
     hooksDir: ctx.checkpoints.dir,
     ...(ctx.engine.badCredential === undefined ? {} : { credentialFault: ctx.engine.badCredential }),
     reportFile: join(dir, 'report.json'),
     summaryFile: join(dir, 'summary.md'),
+    evidenceSecrets: () => evidenceSecrets(ctx),
     linearUrl: ctx.proxy?.url ?? 'https://api.linear.app',
     credentials: {
       ...linear,
@@ -466,9 +471,10 @@ function blockedPaths(report: unknown): string[] {
 }
 
 /**
- * Whether a run merged the sync pull request, which the next run records on
- * `linear`. A release of the suspended lane is not counted: the run that
- * releases it takes the tracked branch in and records it itself.
+ * Whether a run merged the sync pull request. That run records the merge on
+ * `linear` itself, as a run that releases the suspended lane does; the next
+ * run may still change something, such as a sync branch it heals, so settle
+ * allows it one more run.
  */
 function mergedSyncPullRequest(report: unknown): boolean {
   return typeof field(report, ['pullRequest', 'merged']) === 'string';
@@ -503,7 +509,7 @@ async function settleRun(ctx: RunContext, args: Record<string, unknown>): Promis
  * nothing is waited for there.
  */
 async function waitForSyncPullRequestChecks(ctx: RunContext, report: Record<string, unknown>): Promise<boolean> {
-  const reported = report['pullRequest'] as { pullRequest?: { number?: number } | null; checks?: Pick<CheckState, 'state'> | null } | null | undefined;
+  const reported = report['pullRequest'] as { pullRequest?: { number?: number } | null; checks?: Pick<CheckState, 'state' | 'missing'> | null } | null | undefined;
   const number = reported?.pullRequest?.number;
   if (ctx.live === null || typeof number !== 'number' || reported?.checks?.state !== 'pending') return false;
   const world = live(ctx);
@@ -513,7 +519,8 @@ async function waitForSyncPullRequestChecks(ctx: RunContext, report: Record<stri
   await git.run(['fetch', '--quiet', 'origin', `refs/heads/${ctx.names.syncBranch}`]);
   if (await sleepsByDesign(git, pr.head.sha)) return false;
   ctx.log(`waiting up to ${CHECK_WAIT_MS / 60_000} minutes for the checks on the head of sync pull request ${number}`);
-  await waitForHeadChecks(world.rest, pr.head.sha, { signal: ctx.signal, pollMs: ctx.checkPollMs, timeoutMs: CHECK_WAIT_MS });
+  // Also for the expected checks the run found missing: GitHub may not have registered them yet.
+  await waitForHeadChecks(world.rest, pr.head.sha, { signal: ctx.signal, pollMs: ctx.checkPollMs, timeoutMs: CHECK_WAIT_MS, expected: reported.checks?.missing ?? [] });
   ctx.observations.set('settle.checkWaits', Number(ctx.observations.get('settle.checkWaits') ?? 0) + 1);
   return true;
 }
@@ -544,6 +551,7 @@ async function installWorkflows(ctx: RunContext, command: CommandName = 'sync'):
     refPrefix: ctx.names.refPrefix,
     group: runGroup(ctx.names.runId),
     ...dispatchOnlyDrivers(ctx),
+    ...(ctx.scenario.setup.mergeGraceSeconds === undefined ? {} : { mergeGraceSeconds: ctx.scenario.setup.mergeGraceSeconds }),
     actionSha,
   }, wanted);
   if (files.size === 0) return;
@@ -657,12 +665,12 @@ async function startWorkflowRun(ctx: RunContext, event: string, command: Command
 /**
  * Waits for the sync workflow runs that the deployment starts on its own
  * after the scenario's steps, and records each one as an engine run. A sync
- * run takes in the tracked branch as it was when the run started. So the run
- * that merges the sync pull request leaves the merge commit to the next run,
- * which records it in `linear` without writing anything. In a deployment,
- * the merge's push starts that run (the template's push trigger). In a local
- * scenario, `run.settle` runs it. Without this wait, I6's extra run would
- * record the merge and move `linear`.
+ * run takes in the tracked branch as it was when the run started, or at its
+ * own merge of the sync pull request. A later push waits for the next run,
+ * and the merge's push starts one too (the template's push trigger), which
+ * reports the merge commit as the tip it took in. In a local scenario,
+ * `run.settle` runs it. Without this wait, I6's extra run would record a
+ * later push and move `linear`.
  *
  * It waits only once some sync run has taken in a tracked commit. It first
  * takes every sync push run that no step recorded (an earlier
@@ -777,7 +785,7 @@ async function settleWorkflowRun(ctx: RunContext, run: WorkflowRun, command: Com
   const dir = outputFile(join(ctx.runDir, 'workflows', String(outputCount(run.id))), String(outputCount(run.run_attempt ?? 1)));
   mkdirSync(dir, { recursive: true });
   const sources = new Set(world.tree.paths.values());
-  const forbidden = [world.githubToken, world.engineApp.clientSecret, ...(world.outputSecrets ?? []),
+  const forbidden = [world.githubToken, world.engineApp.clientSecret, ...(world.outputSecrets ?? []), ...(world.appTokens?.() ?? []),
     ...contentCanaries(world.manifest.files).filter((file) => sources.has(file.path) && file.canary.length >= 6).map((file) => file.canary)];
   if (!retainWorkflowOutput(dir, logs, result, forbidden)) {
     ctx.observations.set('workflows.outputLeak', true);
@@ -917,6 +925,11 @@ const RUN: Record<string, Executor> = {
   },
   'run.settle': (ctx, args) => settle(ctx, args),
   'run.capture': (ctx) => runCommand(ctx, 'sync', {}),
+  'run.upgrade': async (ctx) => {
+    // Both sides as the old release left them: the engine under test must keep every document and its text.
+    ctx.observations.set(UPGRADE_VIEW, await takeView(ctx, false));
+    upgradeEngine(ctx);
+  },
   'run.lint': (ctx, args) => runCommand(ctx, 'lint', args),
   'run.fix': (ctx, args) => runCommand(ctx, 'fix', args),
   'run.resume-until-complete': async (ctx, args) => {
@@ -1452,12 +1465,13 @@ async function syncBranchWorktree(ctx: RunContext): Promise<Git | null> {
   return new Git(dir, live(ctx).sandbox.env(HARNESS));
 }
 
-async function commitToSyncBranch(ctx: RunContext, change: (git: Git) => Promise<void>, message: string): Promise<string> {
+async function commitToSyncBranch(ctx: RunContext, change: (git: Git) => Promise<void>, message: string, identity?: { name: string; email: string }): Promise<string> {
   const git = await syncBranchWorktree(ctx);
   if (git === null) throw new ProductError('the run has no sync branch');
   try {
     await change(git);
-    await git.run(['commit', '--quiet', '--no-verify', '--all', '-m', message]);
+    const env = identity === undefined ? {} : { GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email };
+    await git.run(['commit', '--quiet', '--no-verify', '--all', '-m', message], { env });
     await git.run(['push', '--quiet', '--no-verify', 'origin', `HEAD:refs/heads/${ctx.names.syncBranch}`]);
     return (await git.text(['rev-parse', 'HEAD'])).trim();
   } finally {
@@ -1549,8 +1563,10 @@ const GIT: Record<string, Executor> = {
       spawnSync('git', ['add', '--all'], { cwd: scratch });
       return;
     }
-    const path = typeof args.path === 'string' ? resolveDestination(ctx, targetPath(ctx), args.path) : sibling(targetPath(ctx), `notes-${token}.md`);
-    await commitAsPerson(ctx, new Map([[path, `# Notes\n\n${noteSentence(token)}\n`]]), 'Add notes', args.bypassHook === true);
+    const path = typeof args.path === 'string' ? resolveDestination(ctx, targetPath(ctx, args.target), args.path) : sibling(targetPath(ctx, args.target), `notes-${token}.md`);
+    // `plus-line`: a lone + below an item's first line, which the Linear-format hook writes with a no-break space after it.
+    const text = args.fixture === 'plus-line' ? `# Notes\n\n- Water the beds\n  +\n- ${noteSentence(token)}\n` : `# Notes\n\n${noteSentence(token)}\n`;
+    await commitAsPerson(ctx, new Map([[path, text]]), 'Add notes', args.bypassHook === true);
     ctx.edits.push({ side: 'git', path, token });
     ctx.observations.set('git.added', path);
   },
@@ -1600,9 +1616,10 @@ const GIT: Record<string, Executor> = {
     const text = await readWorking(git, path);
     await commitAsPerson(ctx, new Map([[path, `${text.replace(/\n*$/, '\n')}\nSee the note.[^1]\n\n[^1]: Added later.\n`]]), 'Add a footnote', args.bypassHook === true);
   },
-  'git.remove-footnote': async (ctx) => {
-    const path = ctx.observations.get('fixture.leftOut') as string | undefined;
-    if (path === undefined) throw new Error('git.remove-footnote needs the left-out document its setup adds');
+  'git.remove-footnote': async (ctx, args) => {
+    // The left-out document the setup adds, or the target `git.add-footnote` gave a footnote.
+    const path = args.target === 'footnoted' ? ctx.observations.get('target.path') as string | undefined : ctx.observations.get('fixture.leftOut') as string | undefined;
+    if (path === undefined) throw new Error('git.remove-footnote needs the left-out document its setup adds, or a document git.add-footnote changed');
     const git = await ctx.person();
     await pull(git, ctx);
     const text = await readWorking(git, path);
@@ -1771,29 +1788,26 @@ const GIT: Record<string, Executor> = {
   'git.ci-fix': async (ctx, args) => {
     // Fix commits a CI job makes on the sync pull request's branch.
     const path = typeof args.target === 'string' ? targetPath(ctx, args.target) : targetPath(ctx);
-    const fixes = Array.isArray(args.fixes) ? (args.fixes as string[]) : ['stable-fix'];
+    const fixes = ciFixes(args);
     const commits = (ctx.observations.get('ciFix.commits') as string[] | undefined) ?? [];
     const interleavings = (ctx.observations.get('report.interleavingsCovered') as string[] | undefined) ?? [];
     interleavings.push(ctx.engine.pausedAt === 'after-capture-push-before-pr' ? 'capture-before-fix' : 'fix-before-capture');
     for (const fix of fixes) {
       const token = nextToken(ctx);
-      const id = fix === 'linear-would-undo' ? 'aligned-table' : 'stable-fix';
+      const id = ciFixHook(fix);
       const addition = fix === 'linear-would-undo'
-        // Column alignment, which Linear drops (it keeps `| -- |` separators).
-        ? `\n| Check | Result |\n|:--|--:|\n| ${token} | ok |\n`
+        // A footnote, whose text Linear moves into a link: the sync holds the file back. The hook keeps the id
+        // the sandbox's pre-commit configuration gives it, so the fix changes no other file.
+        ? `\nChecked, ref ${token}.[^1]\n\n[^1]: By the format job.\n`
         // Linear stores a final paragraph without a trailing newline.
         : `\nChecked by the format job, ref ${token}.`;
       commits.push(await commitToSyncBranch(ctx, async (git) => {
+        // A CI job runs only hooks the tracked branch configures (STEP_PREPARATION adds them); the fix changes the document alone.
+        await git.run(['fetch', '--quiet', 'origin', `refs/heads/${ctx.names.trackedBranch}`]);
+        if (!readHookConfig(await git.text(['show', `FETCH_HEAD:${PRE_COMMIT_CONFIG}`])).hooks.some((hook) => hook.id === id)) throw new HarnessGapError(`git.ci-fix: hook ${id} is not configured on the tracked branch`);
         writeFileSync(join(git.dir, path), `${readFileSync(join(git.dir, path), 'utf8').replace(/\n*$/, '\n')}${addition}`);
-        // The simulated fixing hook must be configured, as in a real CI job.
-        const config = join(git.dir, PRE_COMMIT_CONFIG);
-        const text = readFileSync(config, 'utf8');
-        if (!readHookConfig(text).hooks.some((hook) => hook.id === id)) {
-          const data = parse(text);
-          data.repos.push({ repo: 'local', hooks: [{ id, name: 'Format check', language: 'system', entry: 'true' }] });
-          writeFileSync(config, stringify(data));
-        }
-      }, `Apply the format fixes\n\nPre-commit-fix: ${id}`));
+        // The pre-commit workflow's own commit: its subject, trailer and account.
+      }, `${HOOK_FIX_SUBJECT}\n\nPre-commit-fix: ${id}`, HOOK_FIX_IDENTITY));
       ctx.observations.set(fix === 'linear-would-undo' ? 'ciFix.unstable' : 'ciFix.stable', token);
     }
     ctx.observations.set('ciFix.commits', commits);
@@ -2042,11 +2056,75 @@ const LINEAR: Record<string, Executor> = {
     const world = live(ctx);
     const trashed = ctx.observations.get('fixture.trashedDocument') as { path: string; id: string } | undefined;
     const path = args.fixture === 'trashed-document' && trashed !== undefined ? trashed.path : targetPath(ctx, args.target);
-    const id = args.fixture === 'trashed-document' && trashed !== undefined ? trashed.id : await documentId(ctx, path);
+    const trashedDocuments = ctx.observations.get('linear.trashedDocuments') as Map<string, string> | undefined;
+    const id = args.fixture === 'trashed-document' && trashed !== undefined ? trashed.id : trashedDocuments?.get(path) ?? await documentId(ctx, path);
     setTarget(ctx, path, id);
     await world.editors[editorOf(args)].restoreDocument(id);
-    (ctx.observations.get('linear.trashedDocuments') as Map<string, string> | undefined)?.delete(path);
+    trashedDocuments?.delete(path);
     (ctx.observations.get('linear.editsBeforeTrash') as Map<string, Set<string>> | undefined)?.delete(path);
+  },
+  'linear.create-page': async (ctx, args) => {
+    const editor = live(ctx).editors[editorOf(args)];
+    const path = targetPath(ctx, args.target);
+    const parentDocumentId = await documentId(ctx, path);
+    const parent = await editor.getDocument(parentDocumentId);
+    if (parent === null) throw new EnvBlockedError('the page needs a live parent document');
+    setTarget(ctx, path, parentDocumentId);
+    // Team-zone documents carry the run prefix so cleanup can archive them.
+    const title = `${parent.projectId === null ? ctx.names.teamZonePrefix : ''}Checklist`;
+    const token = nextToken(ctx);
+    const { documentCreate } = await editor.request<{ documentCreate: { document: { id: string } } }>(
+      'CreatePage', 'mutation',
+      'mutation CreatePage($input: DocumentCreateInput!) { documentCreate(input: $input) { document { id } } }',
+      { input: { id: randomUUID(), parentDocumentId, title, content: noteSentence(token) } },
+    );
+    ctx.observations.set('linear.created', documentCreate.document.id);
+    ctx.observations.set('linear.createdUnder', parentDocumentId);
+    ctx.edits.push({ side: 'linear', path: title, token });
+    // The parent's file moves into a folder once it has a page: later steps find it by id.
+    rememberPage(ctx, String(args.target ?? 'document'), parentDocumentId);
+  },
+  // A person moves a page under another page (`parent`: a selector, or `none` for the top level of its container).
+  'linear.move-page': async (ctx, args) => {
+    const editor = live(ctx).editors[editorOf(args)];
+    const id = await pageOf(ctx, String(args.target ?? 'document'));
+    if (id === null) throw new Error('linear.move-page needs a page to move');
+    const parentDocumentId = await pageOf(ctx, String(args.parent));
+    if (parentDocumentId === id) throw new Error('linear.move-page cannot move a page under itself');
+    if (parentDocumentId === null) {
+      // A team-zone page at the top of the zone is below no page of the run, so cleanup would not find it.
+      const { document } = await editor.request<{ document: { project: { id: string } | null } }>('PagePlace', 'query',
+        'query PagePlace($id: String!) { document(id: $id) { project { id } } }', { id });
+      if (document.project === null) throw new Error('linear.move-page moves only a project page to the top level');
+    }
+    // Where the runs so far left the created page's file: a settle may take several runs, so `runs.<n>` cannot say.
+    if (ctx.observations.has('linear.created')) ctx.observations.set(CREATED_FOLDER_BEFORE_MOVE, createdFolderIn(ctx, await takeView(ctx, false)));
+    // parentDocumentId alone: a parent in another container takes the page and its subtree there; null keeps the container.
+    await editor.request('MovePage', 'mutation', 'mutation MovePage($id: String!, $input: DocumentUpdateInput!) { documentUpdate(id: $id, input: $input) { success } }',
+      { id, input: { parentDocumentId } });
+    if (!ctx.observations.has('target.id')) ctx.observations.set('target.id', id);
+    ctx.observations.set('linear.moved', { id, parentDocumentId });
+  },
+  // A person writes text into a folder's page (`target`: the folder, as `git.add` paths name it), which has none in git.
+  'linear.edit-parent': async (ctx, args) => {
+    const editor = live(ctx).editors[editorOf(args)];
+    const folder = resolveDestination(ctx, targetPath(ctx, 'project-document'), String(args.target));
+    const ids = await readRunIds(ctx);
+    // The folder has no text in git yet: the runs before did not write one from its generated heading.
+    if (ids?.has(`${folder}/README.md`)) throw new ProductError(`${folder}/README.md exists before its page holds any text`);
+    const below = [...(ids ?? new Map())].filter(([path]) => path.startsWith(`${folder}/`) && !path.slice(folder.length + 1).includes('/'));
+    if (below.length === 0) throw new ProductError(`no synchronized file directly in ${folder}`);
+    const { document: child } = await editor.request<{ document: { parentDocument: { id: string } | null } }>('FolderPage', 'query',
+      'query FolderPage($id: String!) { document(id: $id) { parentDocument { id } } }', { id: below[0]![1].id });
+    const id = child.parentDocument?.id;
+    if (id === undefined) throw new ProductError(`the files in ${folder} have no parent page`);
+    const [page] = await editor.getDocuments([id], { withContent: true });
+    if (page === undefined) throw new ProductError(`the page of ${folder} is not readable`);
+    if (!isGeneratedHeading(page.title, page.content ?? '')) throw new ProductError(`the page of ${folder} holds more than its generated heading before the edit`);
+    const token = nextToken(ctx);
+    await editor.updateDocument(id, { content: `${(page.content ?? '').trimEnd()}\n\n${noteSentence(token)}\n` });
+    ctx.edits.push({ side: 'linear', path: `${folder}/README.md`, token });
+    ctx.observations.set('linear.editedFolder', folder);
   },
   'linear.create': async (ctx, args) => {
     const world = live(ctx);
@@ -2176,6 +2254,15 @@ const LINEAR: Record<string, Executor> = {
     const world = live(ctx);
     const path = targetPath(ctx, args.target);
     const editor = world.editors[editorOf(args)];
+    if (args.fixture === 'bmp') {
+      // This attachment is expected to stay in Linear while its document is blocked.
+      const bytes = readFileSync(join(REPO_ROOT, 'test/fixtures/assets/pixel.bmp'));
+      await editorEdit(ctx, editorOf(args), path, async (text) => {
+        const upload = await editor.uploadFile({ filename: 'diagram.bmp', contentType: 'image/bmp', bytes });
+        return `${text.replace(/\n*$/, '\n')}\n![diagram](${upload.assetUrl})\n`;
+      });
+      return;
+    }
     await editorEdit(ctx, editorOf(args), path, async (text, token) => {
       const bytes = seededPng(token);
       const upload = await editor.uploadFile({ filename: `diagram-${token}.png`, contentType: 'image/png', bytes: new Uint8Array(bytes) });
@@ -2597,6 +2684,25 @@ const OTHER: Record<string, Executor> = {
     ctx.engine.results.push(result);
     ctx.observations.set(`runs.${ctx.engine.results.length - 1 - ctx.engine.setupRuns}.killed`, true);
     await recordRunView(ctx, ctx.engine.results.length - 1 - ctx.engine.setupRuns);
+  },
+  'merge.format-problems': async (ctx) => {
+    // A person reviews the format problems pull request and merges it; what it held is kept for the assertions.
+    const world = live(ctx);
+    const branch = formatProblemsBranch({ syncBranch: ctx.names.syncBranch } as StateConfig);
+    const open = await world.rest.pullRequests(branch, 'open');
+    const [pr] = open.filter((candidate) => candidate.head.ref === branch);
+    if (pr === undefined) throw new ProductError('no format problems pull request is open to merge');
+    const added = ctx.observations.get('git.added') as string | undefined;
+    const target = ctx.observations.get('target.path') as string | undefined;
+    const rewritten = added === undefined ? undefined : await world.rest.fileText(added, pr.head.sha);
+    ctx.observations.set('formatProblems.beforeMerge', {
+      open: open.filter((candidate) => candidate.head.ref === branch).length,
+      rewroteAdded: rewritten !== undefined && /^ {2}\+\u00a0$/m.test(rewritten),
+      // The path is escaped for a table; the footnote row is this scenario's only one.
+      listsFootnote: target !== undefined && /\| footnote \| yes \|/.test(pr.body ?? ''),
+    });
+    const merged = await world.rest.mergePullRequest(pr.number);
+    ctx.observations.set('merge.commit', merged.sha);
   },
   'merge.pull-request': async (ctx) => {
     // A person merges the sync pull request (Linear → git initial sync).

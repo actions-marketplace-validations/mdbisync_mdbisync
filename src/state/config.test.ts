@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { DEFAULT_STATE_CONFIG, StateConfigError, localRef, refNameProblem, resolveStateConfig, stateRef, suspendedBranch } from './index.ts';
+import { runScaleScript } from '../scale-test-helpers.ts';
+import { DEFAULT_STATE_CONFIG, StateConfigError, localRef, refNameProblem, resolveStateConfig, stateRef, suspendedBranch, formatProblemsBranch } from './index.ts';
 
 describe('state config', () => {
   it('uses the default names when nothing is given', () => {
@@ -16,10 +17,34 @@ describe('state config', () => {
     assert.equal(stateRef(config, 'uploads'), 'refs/mdbisync-t/4f1a9c/uploads');
   });
 
+  it('rejects repeated internal slashes in a ref prefix within a bound', () => {
+    const result = runScaleScript<{ rejected: boolean; elapsedMs: number }>({ config: new URL('./config.ts', import.meta.url) }, `
+      const refPrefix = 'refs/namespace/' + '/'.repeat(100_000) + 'state';
+      let rejected = false;
+      const start = performance.now();
+      try {
+        config.resolveStateConfig({ refPrefix });
+      } catch (error) {
+        rejected = error instanceof config.StateConfigError && error.message.includes('contains "//"');
+      }
+      console.log(JSON.stringify({ rejected, elapsedMs: performance.now() - start }));
+    `, 10_000);
+    assert.equal(result.rejected, true);
+    assert.ok(result.elapsedMs < 1_000, `State config validation took ${result.elapsedMs} ms`);
+  });
+
   it('keeps custom suspended lane names in the configured namespace', () => {
     assert.equal(suspendedBranch(resolveStateConfig()), 'mdbisync/suspended');
     assert.equal(suspendedBranch(resolveStateConfig({syncBranch:'linear-sync'})), 'linear-sync-suspended');
     assert.equal(suspendedBranch(resolveStateConfig({syncBranch:'suspended'})), 'suspended-suspended');
+  });
+
+  it('keeps the format problems branch in the configured namespace, apart from the tracked branch', () => {
+    assert.equal(formatProblemsBranch(resolveStateConfig()), 'mdbisync/format-problems');
+    assert.equal(formatProblemsBranch(resolveStateConfig({syncBranch:'t/4f1a9c/sync'})), 't/4f1a9c/format-problems');
+    assert.equal(formatProblemsBranch(resolveStateConfig({syncBranch:'linear-sync'})), 'linear-sync-format-problems');
+    assert.throws(() => resolveStateConfig({trackedBranch:'mdbisync/format-problems'}), StateConfigError);
+    assert.throws(() => resolveStateConfig({trackedBranch:'mdbisync/format-problems/main'}), StateConfigError);
   });
 
   it('maps branches to remote-tracking refs and keeps state refs as they are', () => {

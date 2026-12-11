@@ -12,6 +12,7 @@ import { type LogEntry } from '../linear/index.ts';
 import { runCli } from '../cli.ts';
 import { NO_STATE_EXIT_CODE, SETUP_FAILED_EXIT_CODE } from '../commands.ts';
 import { CHECK_NAMES } from '../setup/index.ts';
+import { stableId } from '../sync/stable-id.ts';
 import { type FakeWorld, FAKE_APP_SLUG, GITHUB_API, LINEAR_API, fakeFetch, fakeWorld } from '../setup/test-helpers.ts';
 import { PushedKey, commitIds, commitTree, commitUploads, signObservation } from '../state/index.ts';
 import { IDENTITY, type Fixture, createFixture } from '../state/test-helpers.ts';
@@ -197,6 +198,77 @@ describe('preflight', () => {
     assert.equal(studio.name, 'Workshop handbook');
   });
 
+  it('creates a missing project under a new id when its earlier project of the same name is in the trash', async (t) => {
+    const world = fakeWorld();
+    world.linear.projects[0]!.teamIds = ['team-docs'];
+    const firstId = stableId('project', 'team-eng', 'Field notes');
+    const trashed = { id: firstId, name: 'Field notes', teamIds: ['team-eng'] };
+    world.linear.deletedProjects = [trashed];
+    const isolated = await createFixture();
+    t.after(() => isolated.cleanup());
+    await isolated.seed(MINI);
+    const work = (await isolated.clone('work')).dir;
+    const configure = env({ MDBISYNC_DIRECTION: 'git-to-linear', MDBISYNC_CONFIRM: 'true', MDBISYNC_CREATE_PROJECTS: 'true' });
+    const result = await runCli(['initial-sync'], { env: configure, cwd: work, fetch: fakeFetch(world) });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const project = world.linear.projects.find((entry) => entry.name === 'Field notes' && entry.teamIds.includes('team-eng'));
+    assert.equal(project?.id, stableId('project', firstId));
+    assert.deepEqual(world.linear.deletedProjects, [trashed], 'the trashed project stays in the trash');
+    assert.deepEqual(world.writes.filter((write) => write === 'CreateProject'), ['CreateProject', 'CreateProject']);
+    assert.ok(world.linear.documents.some((document) => document.title === 'plan' && document.projectId === project.id));
+  });
+
+  it('a workspace with the leftovers of an earlier sync: the deleted project of the same name and its archived documents stay as they are', async (t) => {
+    // A person deleted the projects of an earlier sync to start again: each project is in the trash, its documents
+    // archived with it, under the titles the files have.
+    const world = fakeWorld();
+    world.linear.projects[0]!.teamIds = ['team-docs'];
+    const firstId = stableId('project', 'team-eng', 'Field notes');
+    world.linear.deletedProjects = [{ id: firstId, name: 'Field notes', teamIds: ['team-eng'] }];
+    world.linear.documents = [
+      { id: 'doc-old-plan', title: 'plan', projectId: firstId, createdAt: '2026-01-01T00:00:01Z', content: 'Old plan.', archivedAt: '2026-01-02T00:00:00Z' },
+      { id: 'doc-old-notes', title: 'backend/notes', teamId: 'team-eng', createdAt: '2026-01-01T00:00:02Z', content: 'Old notes.', trashed: true, archivedAt: '2026-01-02T00:00:00Z' },
+    ];
+    const leftovers = structuredClone(world.linear.documents);
+    const isolated = await createFixture();
+    t.after(() => isolated.cleanup());
+    await isolated.seed(MINI);
+    const work = (await isolated.clone('work')).dir;
+    const configure = env({ MDBISYNC_DIRECTION: 'git-to-linear', MDBISYNC_CONFIRM: 'true', MDBISYNC_CREATE_PROJECTS: 'true' });
+    const result = await runCli(['initial-sync'], { env: configure, cwd: work, fetch: fakeFetch(world) });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const project = world.linear.projects.find((entry) => entry.name === 'Field notes' && entry.teamIds.includes('team-eng'));
+    assert.ok(project !== undefined && project.id !== firstId, 'no new project for Field notes');
+    for (const leftover of leftovers) assert.deepEqual(world.linear.documents.find((d) => d.id === leftover.id), leftover, `${leftover.id} changed`);
+    const plans = world.linear.documents.filter((d) => d.title === 'plan' && d.archivedAt === undefined && d.trashed !== true);
+    assert.deepEqual(plans.map((d) => d.projectId), [project.id], 'the plan has no live document of its own in the new project');
+  });
+
+  it('passes over a chain of trashed ids but stops on a live project of the same name holding the id', async (t) => {
+    const isolated = await createFixture();
+    t.after(() => isolated.cleanup());
+    await isolated.seed(MINI);
+    const work = (await isolated.clone('work')).dir;
+    const configure = env({ MDBISYNC_DIRECTION: 'git-to-linear', MDBISYNC_CONFIRM: 'true', MDBISYNC_CREATE_PROJECTS: 'true' });
+    const firstId = stableId('project', 'team-eng', 'Field notes');
+    const secondId = stableId('project', firstId);
+
+    const chain = fakeWorld();
+    chain.linear.projects[0]!.teamIds = ['team-docs'];
+    chain.linear.deletedProjects = [firstId, secondId].map((id) => ({ id, name: 'Field notes', teamIds: ['team-eng'] }));
+    const passed = await runCli(['initial-sync'], { env: configure, cwd: work, fetch: fakeFetch(chain) });
+    assert.equal(passed.exitCode, 0, passed.stderr);
+    assert.ok(chain.linear.projects.some((entry) => entry.id === stableId('project', secondId) && entry.name === 'Field notes'));
+
+    // A live project of the same name on the id may be this run's own landed write: it is never duplicated.
+    const live = fakeWorld();
+    live.linear.projects[0] = { id: firstId, name: 'Field notes', teamIds: ['team-docs'] };
+    const stopped = await runCli(['initial-sync'], { env: configure, cwd: work, fetch: fakeFetch(live) });
+    assert.match(stopped.stdout, /Could not create project "Field notes"/);
+    assert.deepEqual(live.writes, ['CreateProject']);
+    assert.equal(live.linear.projects.filter((entry) => entry.name === 'Field notes').length, 1);
+  });
+
   it('refuses the write when the project team is missing or the destination is ambiguous', async () => {
     const missing = fakeWorld();
     missing.linear.projects = [];
@@ -283,6 +355,31 @@ describe('preflight', () => {
     assert.equal(world.revoked, 1);
   });
 
+  it('passes the setup check when another run of the same Linear app revoked the shared token', async () => {
+    const entries: LogEntry[] = [];
+    const world = fakeWorld();
+    const request = fakeFetch(world);
+    // Linear hands both runs `fake-token`; the other run ends and revokes it before this run's first read.
+    let ended = false;
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url === `${LINEAR_API}/oauth/token` && ended) {
+        world.minted += 1;
+        return Response.json({ access_token: 'fresh-token', expires_in: 3600, scope: 'read write' });
+      }
+      if (url === `${LINEAR_API}/graphql` && new Headers(init?.headers).get('authorization') === 'Bearer fake-token') {
+        ended = true;
+        return Response.json({ errors: [{ message: 'Authentication required', extensions: { code: 'AUTHENTICATION_ERROR' } }] }, { status: 401 });
+      }
+      return request(input, init);
+    };
+    const result = await runCli(['check'], { env: env(), cwd, fetch, log: (entry: LogEntry) => { entries.push(entry); } });
+    assert.equal(result.exitCode, 0, result.stdout);
+    assert.deepEqual(entries.map(e => [e.operation, e.status]), [['oauth.token', 200], ['SetupTargets', 401], ['oauth.token', 200], ['SetupTargets', 200], ['oauth.revoke', 200]]);
+    assert.equal(world.minted, 2);
+    assert.equal(world.revoked, 1);
+  });
+
   it('emits the rejected mint even when setup returns a credential failure', async () => {
     const entries: LogEntry[] = [];
     const log = (entry: LogEntry) => { entries.push(entry); };
@@ -310,7 +407,7 @@ describe('preflight', () => {
       return request(input, init);
     };
     const warnings: string[] = [];
-    await assert.rejects(runCli(['check'], { env: env(), cwd, fetch, log, warn: message => { warnings.push(message); } }), /Entity not found: User/);
+    await assert.rejects(runCli(['check'], { env: env(), cwd, fetch, log, warn: message => { warnings.push(message); } }), (error: Error) => /^SetupTargets: Linear error INPUT_ERROR \(HTTP 400, request setup-query-failed\)$/.test(error.message));
     assert.equal(warnings.length, 1);
     assert.match(warnings[0]!, /token could not be revoked/);
     assert.deepEqual(entries.map(e => [e.operation, e.status]), [['oauth.token', 200], ['SetupTargets', 400], ['oauth.revoke', 401]]);
@@ -350,7 +447,8 @@ describe('preflight', () => {
       const primary = lines.findIndex(line => line.startsWith(action ? '::error' : 'error:'));
       assert.ok(warning >= 0 && primary > warning, child.stderr);
       assert.match(lines[warning]!, /token could not be revoked/);
-      assert.match(lines[primary]!, /Entity not found: User/);
+      assert.match(lines[primary]!, /SetupTargets: Linear error INPUT_ERROR \(HTTP 400, request unknown\)$/);
+      assert.ok(!`${child.stdout}${child.stderr}`.includes('Entity not found'), "Linear's own text is not printed");
       // The runner consumes mask commands; it never logs them.
       const logged = `${child.stdout.replace(/^::add-mask::.*$/gm, '')}${child.stderr}`;
       for (const secret of ['client-id', 'client-secret', 'fake-token', 'gh-token', CANARY]) assert.ok(!logged.includes(secret), secret);
@@ -401,6 +499,19 @@ describe('preflight', () => {
         assert.ok(line.startsWith(`sync: stopped before any write (${code}): `), result.stderr);
         assert.match(line, named);
         assert.equal(world.minted, world.revoked, 'a minted token was not revoked');
+      });
+    }
+
+    for (const field of ['Document.team', 'DocumentFilter.team', 'DocumentCreateInput.teamId', 'DocumentUpdateInput.teamId', 'Document.parentDocument', 'DocumentCreateInput.parentDocumentId', 'DocumentUpdateInput.parentDocumentId'] as const) {
+      it(`stops before writing when Linear removes ${field}`, async () => {
+        const world = fakeWorld();
+        world.linear.missingDocumentField = field;
+        const { result, report } = await run('sync', world);
+        assert.equal(result.exitCode, SETUP_FAILED_EXIT_CODE);
+        assert.equal(report.code, 'linear-document-schema-unsupported');
+        assert.ok(result.stderr.includes(`sync: stopped before any write (linear-document-schema-unsupported): Linear no longer accepts ${field}`), result.stderr);
+        assert.deepEqual(report.writes, { linear: {}, git: {}, pullRequests: {} });
+        assert.equal(world.minted, world.revoked);
       });
     }
 

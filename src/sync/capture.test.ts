@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { type TestContext, beforeEach, afterEach, describe, it } from 'node:test';
-import { type Fixture, createFixture, IDENTITY, mergeOnGitHub, remoteRef } from '../state/test-helpers.ts';
-import { fetchState, resolveStateConfig, commitIds, commitUploads, commitTree, movedRefs, pushAtomic, stateRef, readIds, readReservedIds, listTree, readBlobs, PushedKey } from '../state/index.ts';
+import { type Fixture, copyFixture, createFixture, IDENTITY, mergeOnGitHub, remoteRef } from '../state/test-helpers.ts';
+import { Git, fetchState, resolveStateConfig, commitIds, commitUploads, commitTree, movedRefs, pushAtomic, stateRef, readIds, readReservedIds, listTree, readBlobs, PushedKey, signIdsTrailers } from '../state/index.ts';
 import { loadMapping } from '../mapping/index.ts';
 import { MAPPING_BUDGET_BYTES, MAPPING_FILE_BYTES } from '../mapping/blobs.ts';
 import { LinearClient, LinearReads, LinearStoppedError, LinearHttpError, LinearResponseLimitError } from '../linear/index.ts';
-import { fakeWorld, fakeFetch, LINEAR_API } from '../setup/test-helpers.ts';
+import { type FakeWorld, copyWorld, fakeWorld, fakeFetch, LINEAR_API } from '../setup/test-helpers.ts';
 import { resolveTargets } from '../setup/linear.ts';
 import { runCli } from '../cli.ts';
 import { INCOMPLETE_EXIT_CODE } from '../commands.ts';
@@ -15,9 +15,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { GITHUB_API } from '../setup/test-helpers.ts';
-import { fixText, lintInTree, sameMarkdown, splitFile } from '../format/index.ts';
+import { CONTENT_LIMIT, fixText, lintInTree, sameMarkdown, splitFile } from '../format/index.ts';
 import { hookRun } from '../format/test-helpers.ts';
 import { LINK_VARIANT_LINKS, type LinkVariantBudget, capture, linkVariants, linkVariantBudget, prepareLfs } from './capture.ts';
+import { MarkdownLimitError } from '../format/markdown.ts';
 import { type FileContent, contentBytes } from '../state/content.ts';
 import { candidateKey } from './staged.ts';
 import { MERGE_RECORD_MESSAGE, writeTrackedToLinear } from './write.ts';
@@ -25,10 +26,11 @@ import { MARKERS } from '../merge/index.ts';
 import { MARKS } from './marks.ts';
 import { SecurityScratchTreeError, securityGate } from './security.ts';
 import { IMAGE_REPAIR_INPUT_LIMIT } from './image-links.ts';
+import { captureCursorTrailer, readCaptureCheckpoints, withRecorded } from './recorded.ts';
 
 const markOf = (doc: {icon?: string | null, color?: string | null} | undefined) => ({icon: doc?.icon ?? null, color: doc?.color ?? null});
 import { RECORD_MESSAGE } from '../initial-sync/confirm.ts';
-import { documentPath, keptPath, titlePath } from './paths.ts';
+import { documentPath, keptPath, titleFile, titlePath } from './paths.ts';
 import { buildTree, checkRepoPath, isGitDirectoryName } from '../state/objects.ts';
 
 const png = await readFile(new URL('../../test/fixtures/assets/pixel.png', import.meta.url));
@@ -51,23 +53,34 @@ describe('capture from Linear', () => {
   const config = resolveStateConfig({});
   let world: ReturnType<typeof fakeWorld>;
   let context: Parameters<typeof capture>[0];
+  /**
+   * The repositories with the initial state pushed, and the world before the run reads it: built (and checked) by
+   * the first test, copied for each later one, which reads them again as the first did.
+   */
+  let seeded: { fixture: Fixture; world: FakeWorld } | undefined;
   beforeEach(async () => {
-    fixture = await createFixture();
-    await fixture.seed(TREE);
-    const git = await fixture.clone('capture');
+    fixture = seeded === undefined ? await createFixture() : await copyFixture(seeded.fixture);
+    if (seeded === undefined) await fixture.seed(TREE);
+    const git = seeded === undefined ? await fixture.clone('capture') : new Git(join(fixture.root, 'capture'));
     const fetched = await fetchState(git, config);
     const mapping = await loadMapping(git, fetched.tracked);
-    world = fakeWorld();
-    world.linear.documents.push({ id: 'plan', title: 'plan', content: 'Original.\n', projectId: 'project-api', createdAt: '2026-01-01T00:00:00Z' });
+    if (seeded === undefined) {
+      world = fakeWorld();
+      world.linear.documents.push({ id: 'plan', title: 'plan', content: 'Original.\n', projectId: 'project-api', createdAt: '2026-01-01T00:00:00Z' });
+    } else world = copyWorld(seeded.world);
+    const unread = copyWorld(world);
     const linear = new LinearClient({ token: 'test', baseUrl: LINEAR_API, fetch: fakeFetch(world) });
     const { targets } = await resolveTargets(linear, mapping.zones.values());
     assert.ok(targets);
-    const initial = {
-      linear: await commitTree(git, { parents: [fetched.tracked], base: fetched.tracked, changes: new Map(), message: 'Initial state', identity: IDENTITY }),
-      ids: await commitIds(git, null, new Map([['docs/plan.md', { id: 'plan' }]]), IDENTITY),
-      uploads: await commitUploads(git, null, new Map(), IDENTITY, new PushedKey('client-secret', 'owner/repo')),
-    };
-    assert.equal((await pushAtomic(git, config, Object.entries(initial).map(([store, next]) => ({ ref: stateRef(config, store as 'ids' | 'linear' | 'uploads'), expected: null, next })))).ok, true);
+    if (seeded === undefined) {
+      const initial = {
+        linear: await commitTree(git, { parents: [fetched.tracked], base: fetched.tracked, changes: new Map(), message: 'Initial state', identity: IDENTITY }),
+        ids: await commitIds(git, null, new Map([['docs/plan.md', { id: 'plan' }]]), IDENTITY),
+        uploads: await commitUploads(git, null, new Map(), IDENTITY, new PushedKey('client-secret', 'owner/repo')),
+      };
+      assert.equal((await pushAtomic(git, config, Object.entries(initial).map(([store, next]) => ({ ref: stateRef(config, store as 'ids' | 'linear' | 'uploads'), expected: null, next })))).ok, true);
+      seeded = { fixture: await copyFixture(fixture), world: unread };
+    }
     context = { git, fetched: await fetchState(git, config), mapping, targets, linear, identity: IDENTITY, pushedKey: new PushedKey('client-secret', 'owner/repo') };
   });
   afterEach(() => fixture.cleanup());
@@ -177,6 +190,18 @@ describe('capture from Linear', () => {
       assert.equal(world.linear.comments.size, 0);
       await refresh();
     }
+  });
+
+  it('captures a code block of backtick runs near the content limit in deeply nested quotes and the other documents', async () => {
+    const prefix = '> '.repeat(100);
+    const runs = '`a'.repeat(Math.floor((CONTENT_LIMIT - 4 * prefix.length - 20) / 2));
+    world.linear.documents[0]!.content = `${prefix}~~~\n${prefix}${runs}\n${prefix}~~~\n`;
+    world.linear.documents.push({id: 'ordinary', title: 'ordinary', content: 'Ordinary update.\n', projectId: 'project-api', createdAt: '2026-01-03T00:00:00Z'});
+    const result = await run();
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.leftOut, []);
+    assert.equal(await text('docs/plan.md'), `---\ncategory: work\n---\n\n${prefix}\`\`\`\n${prefix}${runs}\n${prefix}\`\`\``);
+    assert.equal(await text('docs/ordinary.md'), 'Ordinary update.');
   });
 
   it('captures a corrected document even when its accepted legacy body exceeds the depth limit', async () => {
@@ -444,7 +469,9 @@ describe('capture from Linear', () => {
     const blockFirst = '---\nlinear-team: Docs\nlinear-project: Handbook\n---\n\nText.\n';
     world.linear.documents.push(
       {id:'notes', title:'notes', projectId:'project-api', content:blockFirst, createdAt:'2026-01-02T00:00:00Z'},
-      {id:'sub-readme', title:'sub/README', projectId:'project-api', content:blockFirst, createdAt:'2026-01-03T00:00:00Z'},
+      // The page `sub` has a page under it: its text is the folder's README.
+      {id:'sub-readme', title:'sub', projectId:'project-api', content:blockFirst, createdAt:'2026-01-03T00:00:00Z'},
+      {id:'sub-page', title:'page', projectId:'project-api', parentDocumentId:'sub-readme', content:'Page.\n', createdAt:'2026-01-04T00:00:00Z'},
     );
     const result = await run();
     assert.equal(result.ok, true);
@@ -795,7 +822,11 @@ describe('capture from Linear', () => {
   });
 
   it('captures a title that names the Git directory by its NTFS short name under an escaped path', async () => {
-    world.linear.documents.push({ id: 'hook', title: 'GIT~1/hooks/post-checkout', content: 'Hook.\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' });
+    world.linear.documents.push(
+      { id: 'short', title: 'GIT~1', content: '# GIT~1\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' },
+      { id: 'hooks', title: 'hooks', content: '# hooks\n', projectId: 'project-api', parentDocumentId: 'short', createdAt: '2026-01-03T00:00:00Z' },
+      { id: 'hook', title: 'post-checkout', content: 'Hook.\n', projectId: 'project-api', parentDocumentId: 'hooks', createdAt: '2026-01-04T00:00:00Z' },
+    );
     const result = await run();
     assert.equal(await text('docs/%47IT~1/hooks/post-checkout.md'), 'Hook.');
     const ids = await readIds(context.git, result.state.ids);
@@ -806,7 +837,9 @@ describe('capture from Linear', () => {
 
   for (const staged of [false, true]) it(`captures a title whose shortened segment would name the Git directory${staged ? ' in the stage step' : ''}, beside an ordinary document`, async () => {
     world.linear.documents.push(
-      { id: 'shortened', title: SHORTENED_GIT_TITLE, content: 'Shortened.\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' },
+      // The page whose long title is shortened to a folder name, and the document under it.
+      { id: 'long', title: SHORTENED_GIT_TITLE.slice(0, -'/note'.length), content: '# Long\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' },
+      { id: 'shortened', title: 'note', content: 'Shortened.\n', projectId: 'project-api', parentDocumentId: 'long', createdAt: '2026-01-02T00:00:01Z' },
       { id: 'ordinary', title: 'ordinary', content: 'Ordinary.\n', projectId: 'project-api', createdAt: '2026-01-03T00:00:00Z' },
     );
     const path = `docs/%67it${'\u200c'.repeat(37)}~9361948027816177/note.md`;
@@ -815,7 +848,8 @@ describe('capture from Linear', () => {
       const paths = new Set<string>();
       const result = await capture(context, { config, state: context.fetched.state, identity: IDENTITY, stageOnly: true, security: { configured: true, check: async (files) => { for (const name of files.keys()) { checkRepoPath(name); paths.add(name); } return []; } } });
       assert.ok(result.ok);
-      assert.deepEqual([...paths].sort(), [path, 'docs/ordinary.md']);
+      assert.deepEqual([...paths].filter((name) => name.endsWith('/note.md') || name === 'docs/ordinary.md').sort(), [path, 'docs/ordinary.md']);
+      assert.ok(![...paths].some((name) => name.split('/').some(isGitDirectoryName)), [...paths].join(', '));
       return;
     }
     const result = await run();
@@ -829,7 +863,7 @@ describe('capture from Linear', () => {
   });
 
   it('moves a document away from an earlier path that names the Git directory', async () => {
-    // An earlier version kept the title `git~2/notes` (which Git accepts) as it was.
+    // An earlier version kept the folder name `git~2` (which Git accepts) as it was.
     const { git } = context;
     const state = context.fetched.state;
     const legacy = 'docs/git~2/notes.md';
@@ -843,16 +877,18 @@ describe('capture from Linear', () => {
     ]);
     assert.equal(pushed.ok, true);
     await refresh();
-    Object.assign(world.linear.documents[0]!, { title: 'git~2/notes', updatedAt: '2026-01-03T00:00:00Z' });
+    // The folder is the page `git~2`, the document under it.
+    world.linear.documents.push({ id: 'folder', title: 'git~2', content: '# git~2\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' });
+    Object.assign(world.linear.documents[0]!, { title: 'notes', parentDocumentId: 'folder', updatedAt: '2026-01-03T00:00:00Z' });
     const result = await run();
-    assert.equal(await text('docs/%67it~2/notes.md'), '---\ncategory: work\n---\n\nOriginal.');
+    assert.equal(await text('docs/%67it~2/notes.md'), '---\ncategory: work\n---\n\nOriginal.\n');
     const paths = (await listTree(git, result.state.linear!)).map((entry) => entry.path);
     assert.ok(!paths.includes(legacy), paths.join(', '));
     assert.equal((await readIds(git, result.state.ids)).get('docs/%67it~2/notes.md')?.id, 'plan');
   });
 
   it('moves a document away from an earlier path that names a reserved GitHub folder', async () => {
-    // An earlier version kept the title `.GitHub/notes` as it was.
+    // An earlier version kept the folder name `.GitHub` as it was.
     const { git } = context;
     const state = context.fetched.state;
     const legacy = 'docs/.GitHub/notes.md';
@@ -866,9 +902,11 @@ describe('capture from Linear', () => {
     ]);
     assert.equal(pushed.ok, true);
     await refresh();
-    Object.assign(world.linear.documents[0]!, { title: '.GitHub/notes', updatedAt: '2026-01-03T00:00:00Z' });
+    // The folder is the page `.GitHub`, the document under it.
+    world.linear.documents.push({ id: 'folder', title: '.GitHub', content: '# .GitHub\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' });
+    Object.assign(world.linear.documents[0]!, { title: 'notes', parentDocumentId: 'folder', updatedAt: '2026-01-03T00:00:00Z' });
     const result = await run();
-    assert.equal(await text('docs/%2EGitHub/notes.md'), '---\ncategory: work\n---\n\nOriginal.');
+    assert.equal(await text('docs/%2EGitHub/notes.md'), '---\ncategory: work\n---\n\nOriginal.\n');
     const paths = (await listTree(git, result.state.linear!)).map((entry) => entry.path);
     assert.ok(!paths.includes(legacy), paths.join(', '));
     assert.equal((await readIds(git, result.state.ids)).get('docs/%2EGitHub/notes.md')?.id, 'plan');
@@ -877,13 +915,14 @@ describe('capture from Linear', () => {
   it('captures a new path, renames by id and moves across projects', async () => {
     world.linear.documents.push({ id: 'new', title: 'guides/new-page', content: 'New.\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z' });
     await run();
-    assert.equal(await text('docs/guides/new-page.md'), 'New.');
+    // A `/` is a character of the title: the file is one name in the project's folder.
+    assert.equal(await text('docs/guides%2Fnew-page.md'), 'New.');
     await refresh();
     Object.assign(world.linear.documents[0]!, { title: 'guides/renamed', projectId: 'project-handbook', updatedAt: '2026-01-03T00:00:00Z' });
     const result = await run();
-    assert.equal(await text('other/guides/renamed.md'), '---\ncategory: work\n---\n\nOriginal.');
+    assert.equal(await text('other/guides%2Frenamed.md'), '---\ncategory: work\n---\n\nOriginal.\n');
     const ids = await readIds(context.git, result.state.ids);
-    assert.equal(ids.get('other/guides/renamed.md')?.id, 'plan');
+    assert.equal(ids.get('other/guides%2Frenamed.md')?.id, 'plan');
     assert.equal(ids.has('docs/plan.md'), false);
   });
 
@@ -974,7 +1013,7 @@ describe('capture from Linear', () => {
     await refresh();
     Object.assign(world.linear.documents[0]!, { title: '', updatedAt: '2026-01-03T00:00:00Z' });
     const result = await run();
-    assert.equal(await text('docs/Untitled.md'), '---\ncategory: work\n---\n\nOriginal.');
+    assert.equal(await text('docs/Untitled.md'), '---\ncategory: work\n---\n\nOriginal.\n');
     const paths = (await listTree(git, result.state.linear!)).map((entry) => entry.path);
     assert.ok(!paths.includes(legacy), paths.join(', '));
     assert.equal((await readIds(git, result.state.ids)).get('docs/Untitled.md')?.id, 'plan');
@@ -1374,7 +1413,8 @@ repos:
     world.linear.documents[0]!.content = '[Target](https://linear.app/example-team/document/target#intro)\n';
     const result = await run();
     assert.equal(result.ok, true);
-    assert.equal(await text('docs/plan.md'), '---\ncategory: work\n---\n\n[Target](<guides/target.md#intro>)');
+    // The `%` of the target's file name is written `%25` in the link, so the link names that file.
+    assert.equal(await text('docs/plan.md'), '---\ncategory: work\n---\n\n[Target](<guides%252Ftarget.md#intro>)');
   });
 
   for (const status of [301, 302, 307, 308, 400, 422]) {
@@ -2108,6 +2148,138 @@ repos:
     assert.ok(calls.every((ids) => !ids.includes('plan')), 'old content was reread');
   });
 
+  it('rereads legacy checkpoints and signs the cursor even when the bodies are unchanged', async (t) => {
+    const early = '2026-01-01T00:00:00.000Z';
+    const late = '2026-01-04T00:00:00.000Z';
+    world.linear.documents.push({id: 'later', title: 'later', projectId: 'project-api', content: 'Later.\n', createdAt: late});
+    assert.equal((await run()).ok, true);
+    await refresh();
+    const state = context.fetched.state;
+    const ids = await commitIds(fixture.remote, null, await readIds(context.git, state.ids), IDENTITY, {
+      message: withRecorded(`Capture document ids\n\n${captureCursorTrailer(late)}`, new Map([['plan', early]])),
+    });
+    await fixture.remote.run(['update-ref', stateRef(config, 'ids'), ids, state.ids!]);
+    await refresh();
+    const getDocuments = context.linear.getDocuments.bind(context.linear);
+    let omitLater = true;
+    const reads = t.mock.method(context.linear, 'getDocuments', async (...[ids, options]: Parameters<typeof getDocuments>) => {
+      const documents = await getDocuments(ids, options);
+      return omitLater && options?.withContent ? documents.filter(({id}) => id !== 'later') : documents;
+    });
+    const bodyIds = () => reads.mock.calls.flatMap(({arguments: [ids, options]}) => options?.withContent === true ? [...ids] : []);
+    const partial = await run();
+    assert.equal(partial.ok, true);
+    assert.ok(bodyIds().includes('plan'));
+    const partialCheckpoints = await readCaptureCheckpoints(context.git, partial.state.ids, partial.state.linear!, context.pushedKey);
+    assert.equal(partialCheckpoints.cursor, null);
+    assert.deepEqual(partialCheckpoints.recorded, new Map([['plan', early]]));
+
+    omitLater = false;
+    await refresh();
+    reads.mock.resetCalls();
+    const upgraded = await run();
+    assert.equal(upgraded.ok, true);
+    assert.equal(upgraded.state.linear, state.linear);
+    assert.deepEqual(bodyIds(), ['later']);
+    assert.equal((await readCaptureCheckpoints(context.git, upgraded.state.ids, upgraded.state.linear!, context.pushedKey)).cursor, late);
+
+    await refresh();
+    reads.mock.resetCalls();
+    assert.equal((await run()).ok, true);
+    assert.ok(!bodyIds().includes('plan'));
+  });
+
+  it('skips a body whose timestamp matches a signed document checkpoint without moving the refs', async (t) => {
+    const first = await run();
+    const ids = await commitIds(context.git, first.state.ids, await readIds(context.git, first.state.ids), IDENTITY, {
+      message: withRecorded('Record document ids', new Map([['plan', '2026-01-01T00:00:00.000Z']])),
+      always: true,
+      sign: signIdsTrailers(context.pushedKey, first.state.linear!),
+    });
+    const ref = stateRef(config, 'ids');
+    assert.equal((await pushAtomic(context.git, config, [{ref, expected: first.state.ids, next: ids}])).ok, true);
+    await refresh();
+    const reads = t.mock.method(context.linear, 'getDocuments');
+    const result = await run();
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.state, {...first.state, ids});
+    assert.ok(!reads.mock.calls.some(({arguments: [ids, options]}) => options?.withContent === true && ids.includes('plan')));
+    const anotherRepo = new PushedKey('client-secret', 'owner/another-repo');
+    const checkpoints = await readCaptureCheckpoints(context.git, ids, first.state.linear!, anotherRepo);
+    assert.equal(checkpoints.cursor, null);
+    assert.equal(checkpoints.recorded.size, 0);
+  });
+
+  it('rotates bounded legacy digest batches past documents it could not read', async (t) => {
+    for (let i = 1; i <= 34; i += 1) world.linear.documents.push({
+      id: `note-${i}`, title: `note-${i}`, content: 'Meeting notes.\n', projectId: 'project-api', createdAt: '2026-01-02T00:00:00Z',
+    });
+    world.linear.documents.push({id: 'latest', title: 'latest', content: 'Latest notes.\n', projectId: 'project-api', createdAt: '2026-01-03T00:00:00Z'});
+    const first = await run();
+    assert.equal(first.ok, true);
+    const legacy = await readIds(context.git, first.state.ids);
+    assert.equal([...legacy.values()].filter(({observedMac}) => observedMac !== undefined).length, legacy.size);
+    for (const entry of legacy.values()) delete entry.observedMac;
+    const ids = await commitIds(fixture.remote, first.state.ids, legacy, IDENTITY, {message: 'Record document ids'});
+    const ref = stateRef(config, 'ids');
+    await fixture.remote.run(['update-ref', ref, ids, first.state.ids!]);
+
+    const signed = async () => new Set([...(await readIds(context.git, context.fetched.state.ids))]
+      .filter(([, {observedMac}]) => observedMac !== undefined).map(([path]) => path));
+    const getDocuments = context.linear.getDocuments.bind(context.linear);
+    const failed = new Set<string>();
+    let omit = true;
+    t.mock.method(context.linear, 'getDocuments', async (...[ids, options]: Parameters<typeof getDocuments>) => {
+      if (options?.optionalBodyLimit === undefined) return getDocuments(ids, options);
+      if (!omit) return getDocuments(ids.filter((id) => !failed.has(id)), options);
+      for (const id of ids) failed.add(id);
+      return [];
+    });
+
+    await refresh();
+    assert.equal((await run()).ok, true);
+    await refresh();
+    assert.deepEqual(await signed(), new Set(['docs/latest.md']));
+    assert.equal(failed.size, 32);
+    assert.ok(!failed.has('plan'));
+
+    // The earlier batch stays unavailable. The documents that follow it can still be signed.
+    omit = false;
+    assert.equal((await run()).ok, true);
+    await refresh();
+    assert.ok((await signed()).has('docs/plan.md'));
+    assert.equal((await signed()).size, legacy.size - failed.size);
+  });
+
+  it('uses signed checkpoints only on the Linear observation history they describe', async () => {
+    const before = context.fetched.state.linear!;
+    const time = '2026-01-04T00:00:00.000Z';
+    world.linear.documents.push({id: 'later', title: 'later', projectId: 'project-api', content: 'Later.\n', createdAt: time});
+    const captured = await run();
+    assert.equal(captured.ok, true);
+    const observation = captured.state.linear!;
+    assert.notEqual(observation, before);
+    const {git, pushedKey} = context;
+    const ids = await commitIds(git, captured.state.ids, await readIds(git, captured.state.ids), IDENTITY, {
+      message: withRecorded('Record document ids', new Map([['later', time]])),
+      always: true,
+      sign: signIdsTrailers(pushedKey, observation),
+    });
+    const next = (parents: string[]) => commitTree(git, {
+      parents, base: parents[0]!, changes: new Map(), message: 'Next observation', identity: IDENTITY, skipIfUnchanged: false,
+    });
+    for (const linear of [observation, await next([observation])]) {
+      const checkpoints = await readCaptureCheckpoints(git, ids, linear, pushedKey);
+      assert.equal(checkpoints.cursor, time);
+      assert.deepEqual(checkpoints.recorded, new Map([['later', time]]));
+    }
+    for (const linear of [before, await next([before, observation])]) {
+      const checkpoints = await readCaptureCheckpoints(git, ids, linear, pushedKey);
+      assert.equal(checkpoints.cursor, null);
+      assert.equal(checkpoints.recorded.size, 0);
+    }
+  });
+
   it('keeps the path of a document whose title was cleared only while it is free and safe', () => {
     assert.equal(keptPath('docs', new Set(), 'docs/plan.md'), 'docs/plan.md');
     assert.equal(keptPath('docs', new Set(['docs/Plan.md']), 'docs/plan.md'), undefined);
@@ -2133,67 +2305,80 @@ repos:
 });
 
 it('makes safe title paths and deterministic collision names', () => {
-  assert.equal(documentPath('docs', 'guides/new-page', 'one', new Set()), 'docs/guides/new-page.md');
+  // A fifth-level title splits at ` › ` into folders: the checks of each name below run on such titles too.
+  const deep = (title: string) => title.replaceAll('/', ' \u203a ');
+  const tailPath = (title: string) => titleFile('', deep(title), true).slice(0, -'.md'.length);
+  const deepPath = (folder: string, title: string, occupied: ReadonlySet<string>, previous?: string) => documentPath(folder, deep(title), 'one', occupied, previous, undefined, true);
+  // Elsewhere a `/` is a character of the one name.
+  assert.equal(documentPath('docs', 'guides/new-page', 'one', new Set()), 'docs/guides%2Fnew-page.md');
+  assert.equal(deepPath('docs', 'guides/new-page', new Set()), 'docs/guides/new-page.md');
+  for (const title of ['/rooted', 'a//b', 'a/']) assert.equal(documentPath('docs', title, 'one', new Set()), `docs/${title.replaceAll('/', '%2F')}.md`);
   for (const title of ['../escape', '/absolute', '.git/config', 'a\\b', 'NUL', 'a: b?', 'a*b', 'a//b']) {
-    const path = documentPath('docs', title, 'one', new Set());
-    assert.ok(path.startsWith('docs/'));
-    assert.ok(!path.split('/').some((segment) => segment === '..' || segment.toLowerCase() === '.git'));
-    assert.ok(!/[\\:*?"<>|]/.test(path));
+    for (const path of [documentPath('docs', title, 'one', new Set()), deepPath('docs', title, new Set())]) {
+      assert.ok(path.startsWith('docs/'));
+      assert.ok(!path.split('/').some((segment) => segment === '..' || segment.toLowerCase() === '.git'), path);
+      assert.ok(!/[\\:*?"<>|]/.test(path));
+    }
   }
   // The NTFS short names of `.git` are escaped like `.git` itself.
   for (const title of ['GIT~1/hooks/post-checkout', 'git~1/config', 'Git~2/hooks/x', 'git~1. /x', '.git. /x', 'git~1:x/y']) {
-    const path = documentPath('docs', title, 'one', new Set());
-    assert.ok(!path.split('/').some(isGitDirectoryName), path);
-    checkRepoPath(path);
+    for (const path of [documentPath('docs', title, 'one', new Set()), deepPath('docs', title, new Set())]) {
+      assert.ok(!path.split('/').some(isGitDirectoryName), path);
+      checkRepoPath(path);
+    }
   }
   for (const folder of ['', 'docs', 'docs/nested']) {
     for (const title of ['.github/x', '.GitHub/workflows/notes', 'nested/.GITHUB/page']) {
       const raw = `${folder === '' ? '' : `${folder}/`}${title}.md`;
-      const path = documentPath(folder, title, 'one', new Set());
-      assert.equal(documentPath(folder, title, 'one', new Set(), raw), raw, 'an existing Git-authored path is preserved');
+      const path = deepPath(folder, title, new Set());
+      assert.equal(deepPath(folder, title, new Set(), raw), raw, 'an existing Git-authored path is preserved');
       assert.ok(!path.split('/').some((part) => part.toLowerCase() === '.github'), path);
-      assert.equal(documentPath(folder, title, 'one', new Set(), path), path);
+      assert.equal(deepPath(folder, title, new Set(), path), path);
     }
   }
   // A title never places its document inside an `assets` folder below the annotated folder.
   for (const title of ['assets/notes', 'guides/assets/notes']) {
-    const path = documentPath('docs', title, 'one', new Set());
+    const path = deepPath('docs', title, new Set());
     assert.ok(path.startsWith('docs/') && !path.slice('docs/'.length).split('/').slice(0, -1).includes('assets'), path);
-    assert.equal(documentPath('docs', title, 'one', new Set(), path), path, 'the flattened place is kept');
+    assert.equal(deepPath('docs', title, new Set(), path), path, 'the flattened place is kept');
   }
-  assert.equal(documentPath('docs', 'Assets/notes', 'one', new Set()), 'docs/Assets/notes.md');
+  assert.equal(deepPath('docs', 'Assets/notes', new Set()), 'docs/Assets/notes.md');
   assert.equal(documentPath('team/assets', 'notes', 'one', new Set()), 'team/assets/notes.md', 'an annotated folder is not renamed');
   assert.equal(titlePath('.github'), '%2Egithub');
-  assert.equal(titlePath('.github./x'), '.github%2E/x');
-  assert.equal(titlePath('.github-notes/x'), '.github-notes/x');
-  assert.equal(titlePath('GIT~1/hooks'), '%47IT~1/hooks');
+  assert.equal(titlePath('.github/x'), '.github%2Fx');
+  assert.equal(tailPath('.github./x'), '.github%2E/x');
+  assert.equal(tailPath('.github-notes/x'), '.github-notes/x');
+  assert.equal(tailPath('GIT~1/hooks'), '%47IT~1/hooks');
   // A segment shortened for its length is checked again: the shortened name would name the Git directory.
   assert.ok(isGitDirectoryName(`git${'\u200c'.repeat(37)}~9361948027816177`), 'the test title shortens to a Git directory name');
-  assert.equal(titlePath(SHORTENED_GIT_TITLE), `%67it${'\u200c'.repeat(37)}~9361948027816177/note`);
-  const first = documentPath('docs', SHORTENED_GIT_TITLE, 'one', new Set());
-  const taken = documentPath('docs', SHORTENED_GIT_TITLE, 'one', new Set([first]));
+  assert.equal(tailPath(SHORTENED_GIT_TITLE), `%67it${'\u200c'.repeat(37)}~9361948027816177/note`);
+  const first = deepPath('docs', SHORTENED_GIT_TITLE, new Set());
+  const taken = deepPath('docs', SHORTENED_GIT_TITLE, new Set([first]));
   assert.notEqual(taken, first);
   // A title flattened next to a file is shortened as a whole and checked again too: its hash starts with digits only.
-  const flattened = `git${'\u200c'.repeat(37)}/${'y'.repeat(80)}304`;
-  const beside = documentPath('docs', flattened, 'one', new Set(['docs/git' + '\u200c'.repeat(37)]));
-  assert.equal(beside, `docs/%67it${'\u200c'.repeat(37)}~9789717049867131~${createHash('sha256').update('one').digest('hex').slice(0, 12)}.md`);
+  const flattened = `git${'\u200c'.repeat(37)}/${'y'.repeat(80)}1555`;
+  const beside = deepPath('docs', flattened, new Set(['docs/git' + '\u200c'.repeat(37)]));
+  assert.equal(beside, `docs/%67it${'\u200c'.repeat(37)}~5147441349911419~${createHash('sha256').update('one').digest('hex').slice(0, 12)}.md`);
   for (const path of [first, taken, beside]) {
     assert.ok(!path.split('/').some(isGitDirectoryName), path);
     checkRepoPath(path);
   }
-  assert.equal(titlePath('git~1x/page'), 'git~1x/page');
+  assert.equal(tailPath('git~1x/page'), 'git~1x/page');
   // Names that were already safe keep the file name they had.
-  assert.equal(titlePath('.git./x'), '.git%2E/x');
-  assert.equal(titlePath('git~1 /x'), 'git~1%20/x');
+  assert.equal(tailPath('.git./x'), '.git%2E/x');
+  assert.equal(tailPath('git~1 /x'), 'git~1%20/x');
   // A git-originated file name that names the Git directory is not kept.
-  assert.equal(documentPath('docs', 'git~2/notes', 'one', new Set(), 'docs/git~2/notes.md'), 'docs/%67it~2/notes.md');
+  assert.equal(deepPath('docs', 'git~2/notes', new Set(), 'docs/git~2/notes.md'), 'docs/%67it~2/notes.md');
   assert.equal(documentPath('docs', '100% done', 'one', new Set(), 'docs/100% done.md'), 'docs/100% done.md');
   // A path at the repository root never starts with `-`, which tools read as an option.
   assert.equal(documentPath('', '--config=x', 'one', new Set()), '%2D-config=x.md');
-  assert.equal(documentPath('', '-c/-d', 'one', new Set()), '%2Dc/-d.md');
+  assert.equal(documentPath('', '-c/-d', 'one', new Set()), '%2Dc%2F-d.md');
+  assert.equal(documentPath('', '-c \u203a -d', 'one', new Set(), undefined, undefined, true), '%2Dc/-d.md');
   assert.equal(documentPath('', 'a-b', 'one', new Set()), 'a-b.md');
   // Such a file at the root moves to the encoded name, however it was named before.
   assert.equal(documentPath('', '-x', 'one', new Set(), '-x.md'), '%2Dx.md');
+  assert.equal(documentPath('', '%2Dx', 'one', new Set(), '%2Dx.md'), '%252Dx.md');
+  assert.equal(documentPath('docs', '%2Dx', 'one', new Set(), 'docs/%2Dx.md'), 'docs/%2Dx.md');
   const rootCollision = documentPath('', '-x', 'one', new Set(['%2Dx.md']));
   assert.match(rootCollision, /^%2Dx~[0-9a-f]{12}\.md$/);
   assert.equal(documentPath('', '-x', 'one', new Set(['%2Dx.md']), rootCollision), rootCollision);
@@ -2373,5 +2558,26 @@ describe('staged texts with rejected link targets', () => {
     const settled = new Set(all.slice(0, 5).map((set) => String([...set.values()][0])));
     const rest = [...dense(10).variants({ budget: unlimited(), settled: (_, text) => settled.has(text) })];
     assert.equal(rest.length, all.length - 5);
+  });
+
+  it('passes over a text past the Markdown limits and stages the other documents', () => {
+    // Document 0 links 1, 2 and 3; its text with 2 rejected is past the limits. Document 4 links 0.
+    const paths = Array.from({ length: 5 }, (_, i) => `docs/d${i}.md`);
+    const documentIds = new Map(paths.map((path, i) => [path, `d${i}`]));
+    const links = (index: number) => (index === 0 ? [1, 2, 3] : index === 4 ? [0] : []);
+    const textOf = (candidate: { index: number }, targets: ReadonlyMap<string, string>) => {
+      if (candidate.index === 0 && !targets.has(paths[2]!)) throw new MarkdownLimitError('tables');
+      return links(candidate.index).map((i) => (targets.has(paths[i]!) ? `[d](./d${i}.md)` : `[d](https://linear.app/team/document/d${i})`)).join('\n');
+    };
+    const candidates = new Map(paths.map((path, i) => [`d${i}`, { index: i, path, files: new Map<string, FileContent>([[path, textOf({ index: i }, documentIds)]]) }]));
+    const reset = (rejected: ReadonlySet<string>, targets: Map<string, string>) => {
+      for (const [path, target] of targets) if (rejected.has(target)) targets.delete(path);
+    };
+    const sets = [...linkVariants(candidates, textOf, reset, documentIds, { budget: { sets: 100, work: 1_000_000 } })];
+    // Document 0's texts that fit are still staged: with 1, with 3, and with both rejected.
+    const link = (i: number, rejected: boolean) => (rejected ? `[d](https://linear.app/team/document/d${i})` : `[d](./d${i}.md)`);
+    const d0 = (one: boolean, three: boolean) => [link(1, one), link(2, false), link(3, three)].join('\n');
+    assert.deepEqual(sets.filter((set) => set.has('docs/d0.md')).map((set) => String(set.get('docs/d0.md'))).sort(), [d0(true, false), d0(false, true), d0(true, true)].sort());
+    assert.deepEqual(sets.filter((set) => set.has('docs/d4.md')).map((set) => String(set.get('docs/d4.md'))), ['[d](https://linear.app/team/document/d0)']);
   });
 });

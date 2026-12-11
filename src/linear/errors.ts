@@ -55,15 +55,18 @@ export class LinearGraphQLError extends LinearError {
   readonly notFound: boolean;
   /** Linear's `x-request-id` of the answer. */
   readonly requestId: string | undefined;
-  /** Linear's own message, as it sent it; it may quote the request, so a caller checks it before it reports it. */
+  /**
+   * Linear's own message, as it sent it. It may quote the request, so it stays
+   * out of the error's message: only a caller that checks it reports it.
+   */
   readonly detail: string | undefined;
 
   constructor(operation: string, httpStatus: number, error: GraphQLErrorShape, requestId?: string) {
-    const code = stringOrUndefined(error.extensions?.code);
+    const code = linearErrorCode(error.extensions?.code);
     const type = stringOrUndefined(error.extensions?.type);
     super(
       operation,
-      message('linear.error', { operation, code: code ?? 'unknown', status: httpStatus, request: requestId ?? 'unknown', detail: error.message ?? '' }).trim(),
+      message('linear.error', { operation, code: code ?? 'unknown', status: httpStatus, request: requestId ?? 'unknown' }),
     );
     this.code = code;
     this.type = type;
@@ -146,16 +149,20 @@ export class LinearReadBackError extends LinearError {
 
 /**
  * A create whose answer was lost was applied, but the document read back by
- * its id holds content other than the content sent: someone edited it before
+ * its id is not as sent: someone edited, renamed, moved or trashed it before
  * the read. The create took effect, so the caller keeps `document.id`; the
- * content is not the write's own, and the next read of Linear takes it in.
+ * document as it is now is not the write's own, and the next read of Linear
+ * takes it in. `contentAsSent` tells a rename, move or trash from an edit:
+ * the document still holds the content sent, so that content is the write's.
  */
 export class LinearCreateEditedError extends LinearError {
   readonly document: LinearDocument;
+  readonly contentAsSent: boolean;
 
-  constructor(operation: string, document: LinearDocument) {
+  constructor(operation: string, document: LinearDocument, contentAsSent: boolean) {
     super(operation, message('linear.create-edited', { operation }));
     this.document = document;
+    this.contentAsSent = contentAsSent;
   }
 }
 
@@ -214,6 +221,15 @@ export function describeStop(reason: StopReason): string {
       : message('linear.rate-limited-retry', { seconds: reason.retryAfterSeconds });
   }
   return message('linear.budget-low', { header: reason.header, remaining: reason.remaining, threshold: reason.threshold });
+}
+
+/**
+ * Linear's error code when it has a code's shape (`INPUT_ERROR`,
+ * `FORBIDDEN`), so it can be printed and logged; anything else may be
+ * text that quotes the request, and is left out.
+ */
+export function linearErrorCode(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(value) ? value : undefined;
 }
 
 function stringOrUndefined(value: unknown): string | undefined {

@@ -212,6 +212,21 @@ describe('folder mapping', () => {
     });
   });
 
+  it('leaves out a name and the encoding of the same title under one parent', () => {
+    const mapping = mapTree({
+      'docs/README.md': team('DOCS'),
+      'docs/100%.md': 'one',
+      'docs/100%25.md': 'two',
+      'docs/ops%2Frunbook.md': 'three',
+      'docs/ops/runbook.md': 'four, under the page ops',
+    });
+    const leftOut = Object.fromEntries(mapping.leftOut.map((file) => [file.path, [file.rule, file.collidesWith]]));
+    assert.deepEqual(leftOut, {
+      'docs/100%.md': ['duplicate-title', ['docs/100%25.md']],
+      'docs/100%25.md': ['duplicate-title', ['docs/100%.md']],
+    });
+  });
+
   it('names at most three other files of a larger collision and counts the rest', () => {
     const names = ['Guide', 'guide', 'GUIDE', 'gUide', 'guIde'];
     const mapping = mapTree({ 'docs/README.md': team('DOCS'), ...Object.fromEntries(names.map((name) => [`docs/${name}.md`, name])) });
@@ -346,5 +361,65 @@ describe('folder mapping of a commit', () => {
     } finally {
       await fixture.cleanup();
     }
+  });
+});
+
+describe('nesting', () => {
+  const nestingOf = (mapping: RepositoryMapping) => Object.fromEntries(mapping.documents.map((document) => [document.path, document.nesting]));
+
+  it('places each file under its folder, relative to the zone, with folder texts as parents', () => {
+    const mapping = mapTree({
+      'docs/README.md': team('ENG'),
+      'docs/intro.md': '# Intro\n',
+      'docs/guides/README.md': '# Guides\n',
+      'docs/guides/setup.md': '# Setup\n',
+      'docs/plan.md': '# Plan\n',
+      'docs/plan/q1.md': '# Q1\n',
+      'docs/a/b/c/d/e/f.md': '# F\n',
+    });
+    assert.deepEqual(nestingOf(mapping), {
+      'docs/README.md': { parent: null, title: 'README' },
+      'docs/intro.md': { parent: null, title: 'intro' },
+      'docs/guides/README.md': { parent: null, title: 'guides' },
+      'docs/guides/setup.md': { parent: 'docs/guides', title: 'setup' },
+      'docs/plan.md': { parent: null, title: 'plan' },
+      'docs/plan/q1.md': { parent: 'docs/plan', title: 'q1' },
+      'docs/a/b/c/d/e/f.md': { parent: 'docs/a/b/c/d', title: 'e › f' },
+    });
+    // The 1.0.x title path stays for the initial sync and the reports.
+    assert.equal(mapping.documents.find((document) => document.path === 'docs/guides/setup.md')?.title, 'guides/setup');
+    assert.deepEqual(mapping.nesting.get('docs')?.folders.map((folder) => [folder.folder, folder.text]), [
+      ['a', undefined], ['guides', 'guides/README.md'], ['plan', 'plan.md'], ['a/b', undefined], ['a/b/c', undefined], ['a/b/c/d', undefined],
+    ]);
+  });
+
+  it('leaves out a file a folder displaces, naming what takes its place', () => {
+    const mapping = mapTree({
+      'docs/README.md': team('ENG'),
+      'docs/guides.md': '# Sibling\n',
+      'docs/guides/README.md': '# Guides\n',
+      'docs/guides/setup.md': '# Setup\n',
+      'docs/Notes.md': '# Notes\n',
+      'docs/notes/x.md': '# X\n',
+    });
+    assert.deepEqual(mapping.leftOut.map((file) => [file.path, file.rule, file.collidesWith]), [
+      ['docs/guides.md', 'duplicate-title', ['docs/guides/README.md']],
+      ['docs/Notes.md', 'duplicate-title', ['docs/notes']],
+    ]);
+    assert.deepEqual(Object.keys(nestingOf(mapping)).sort(), ['docs/README.md', 'docs/guides/README.md', 'docs/guides/setup.md', 'docs/notes/x.md']);
+  });
+
+  it('nests each zone apart, and a file left unsynchronized still makes its folder a parent', () => {
+    const mapping = mapTree({
+      'README.md': team('ENG'),
+      'ops/run.md': '# Run\n',
+      'api/README.md': project('API'),
+      'api/v1/ref.md': '# Ref\n',
+      'api/held/big.md': Buffer.alloc(0),
+    });
+    assert.deepEqual(nestingOf(mapping)['ops/run.md'], { parent: 'ops', title: 'run' });
+    assert.deepEqual(nestingOf(mapping)['api/v1/ref.md'], { parent: 'api/v1', title: 'ref' });
+    assert.deepEqual([...mapping.nesting.keys()].sort(), ['', 'api']);
+    assert.deepEqual(mapping.nesting.get('api')?.folders.map((folder) => folder.folder), ['held', 'v1']);
   });
 });
